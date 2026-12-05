@@ -1,0 +1,218 @@
+"""Tests for ApplicationRunner orchestration using fake browser and LLM planner."""
+
+from pathlib import Path
+
+from job_bot.browser import DOMElement, PageSnapshot
+from job_bot.config import AppSettings, CandidateProfile, SubmitMode
+from job_bot.llm import ActionType, FieldAction, PagePlan
+from job_bot.runner import ApplicationRunner
+from job_bot.sheets import JobRow, LocalStateStore
+
+
+class FakeSheetClient:
+    def __init__(self, jobs: list[JobRow]) -> None:
+        self._jobs = jobs
+        self.can_write_back = True
+        self.updated: list[tuple[int, str]] = []
+
+    def fetch_jobs(self) -> list[JobRow]:
+        return self._jobs
+
+    def update_row_status(self, row_number: int, status: str) -> bool:
+        self.updated.append((row_number, status))
+        return True
+
+
+class FakeBrowser:
+    def __init__(self, snapshots: list[PageSnapshot]) -> None:
+        self.snapshots = list(snapshots)
+        self.index = 0
+        self.navigated: list[str] = []
+        self.executed: list[FieldAction] = []
+        self.clicked: list[int] = []
+        self.screenshots: list[Path] = []
+
+    async def navigate(self, url: str) -> None:
+        self.navigated.append(url)
+
+    async def capture_snapshot(self) -> PageSnapshot:
+        snap = self.snapshots[min(self.index, len(self.snapshots) - 1)]
+        self.index += 1
+        return snap
+
+    async def execute_action(
+        self,
+        action: FieldAction,
+        resume_path: Path | None = None,
+        cover_letter_path: Path | None = None,
+    ) -> str:
+        self.executed.append(action)
+        return f"{action.action}:{action.element_id}"
+
+    async def click_element_by_id(self, element_id: int) -> None:
+        self.clicked.append(element_id)
+
+    async def highlight_element(self, element_id: int) -> None:
+        return None
+
+    async def save_screenshot(self, path: Path) -> None:
+        self.screenshots.append(path)
+
+
+class SequencePlanner:
+    def __init__(self, plans: list[PagePlan]) -> None:
+        self.plans = list(plans)
+        self.calls = 0
+
+    def plan_page(self, profile_data: dict, page_snapshot: dict, history: list[str]) -> PagePlan:
+        plan = self.plans[min(self.calls, len(self.plans) - 1)]
+        self.calls += 1
+        return plan
+
+
+async def test_runner_auto_submits_multi_step_and_skips_completed(tmp_path: Path) -> None:
+    jobs = [
+        JobRow(row_number=2, url="https://jobs.example.com/done", status="applied"),
+        JobRow(row_number=3, url="https://jobs.example.com/1", company="Acme", title="SWE"),
+    ]
+    sheet = FakeSheetClient(jobs)
+    state = LocalStateStore(tmp_path / "state.json")
+    settings = AppSettings(
+        _env_file=None,
+        submit_mode=SubmitMode.AUTO,
+        screenshots_dir=tmp_path / "shots",
+        headless=True,
+    )
+    profile = CandidateProfile()
+
+    browser = FakeBrowser(
+        [
+            PageSnapshot(
+                url="https://jobs.example.com/1",
+                title="SWE at Acme",
+                body_text="Apply for SWE",
+                elements=[DOMElement(element_id=1, tag="a", text="Apply Now")],
+            ),
+            PageSnapshot(
+                url="https://jobs.example.com/1/apply",
+                title="Apply",
+                body_text="Application Form",
+                elements=[
+                    DOMElement(element_id=2, tag="input", input_type="email", label="Email"),
+                    DOMElement(element_id=3, tag="button", text="Submit Application"),
+                ],
+            ),
+            PageSnapshot(
+                url="https://jobs.example.com/1/thanks",
+                title="Thank you",
+                body_text="Application received!",
+                elements=[],
+            ),
+        ]
+    )
+    planner = SequencePlanner(
+        [
+            PagePlan(page_state="job_description", summary="Click apply", next_element_id=1),
+            PagePlan(
+                page_state="application_form",
+                summary="Fill email and submit",
+                actions=[FieldAction(element_id=2, action=ActionType.FILL, value="a@b.com")],
+                submit_element_id=3,
+            ),
+            PagePlan(page_state="confirmation", summary="Thank you page"),
+        ]
+    )
+
+    runner = ApplicationRunner(
+        settings=settings,
+        profile=profile,
+        sheet_client=sheet,  # type: ignore[arg-type]
+        state_store=state,
+        planner=planner,
+        base_dir=tmp_path,
+    )
+    results = await runner.run_all(browser=browser)
+
+    assert len(results) == 1
+    assert results[0].status == "applied"
+    assert browser.navigated == ["https://jobs.example.com/1"]
+    assert browser.clicked == [1, 3]
+    assert sheet.updated == [(3, "applied")]
+    assert state.is_done("https://jobs.example.com/1")
+
+
+async def test_runner_dry_run_stops_before_submit(tmp_path: Path) -> None:
+    jobs = [JobRow(row_number=2, url="https://jobs.example.com/2", company="Beta")]
+    sheet = FakeSheetClient(jobs)
+    state = LocalStateStore(tmp_path / "state.json")
+    settings = AppSettings(
+        _env_file=None,
+        submit_mode=SubmitMode.DRY_RUN,
+        screenshots_dir=tmp_path / "shots",
+        headless=True,
+    )
+    browser = FakeBrowser(
+        [
+            PageSnapshot(
+                url="https://jobs.example.com/2",
+                title="Apply",
+                body_text="Form",
+                elements=[DOMElement(element_id=5, tag="button", text="Submit")],
+            )
+        ]
+    )
+    planner = SequencePlanner(
+        [
+            PagePlan(
+                page_state="application_form",
+                summary="Ready to submit",
+                actions=[FieldAction(element_id=1, action=ActionType.FILL, value="Alex")],
+                submit_element_id=5,
+            )
+        ]
+    )
+
+    runner = ApplicationRunner(
+        settings=settings,
+        profile=CandidateProfile(),
+        sheet_client=sheet,  # type: ignore[arg-type]
+        state_store=state,
+        planner=planner,
+        base_dir=tmp_path,
+    )
+    results = await runner.run_all(browser=browser)
+
+    assert results[0].status == "dry_run_ready"
+    assert browser.clicked == []
+    assert len(browser.screenshots) == 1
+
+
+async def test_runner_pauses_cleanly_on_captcha_in_headless_mode(tmp_path: Path) -> None:
+    jobs = [JobRow(row_number=2, url="https://jobs.example.com/3")]
+    sheet = FakeSheetClient(jobs)
+    state = LocalStateStore(tmp_path / "state.json")
+    settings = AppSettings(_env_file=None, headless=True)
+    browser = FakeBrowser(
+        [
+            PageSnapshot(
+                url="https://jobs.example.com/3",
+                title="Verify",
+                body_text="Please verify you are human",
+                has_captcha=True,
+            )
+        ]
+    )
+    planner = SequencePlanner([])
+
+    runner = ApplicationRunner(
+        settings=settings,
+        profile=CandidateProfile(),
+        sheet_client=sheet,  # type: ignore[arg-type]
+        state_store=state,
+        planner=planner,
+        base_dir=tmp_path,
+    )
+    results = await runner.run_all(browser=browser)
+
+    assert results[0].status == "needs_human"
+    assert planner.calls == 0

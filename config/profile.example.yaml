@@ -1,0 +1,54 @@
+# Copy this file to config/profile.yaml and fill in your real details.
+# Never commit config/profile.yaml or your resume PDF to git.
+
+personal:
+  first_name: "Alex"
+  last_name: "Rivera"
+  full_name: "Alex Rivera"
+  email: "alex.rivera@example.com"
+  phone: "+1-555-019-2834"
+  location: "San Francisco, CA, USA"
+  city: "San Francisco"
+  state: "CA"
+  country: "United States"
+  postal_code: "94105"
+
+links:
+  linkedin: "https://www.linkedin.com/in/alex-rivera"
+  github: "https://github.com/alexrivera"
+  portfolio: "https://alexrivera.dev"
+  website: "https://alexrivera.dev"
+
+work_authorization:
+  authorized_to_work_in_us: true
+  requires_sponsorship: false
+  visa_status: "US Citizen"
+  willing_to_relocate: true
+  notice_period: "2 weeks"
+  earliest_start_date: "Immediately"
+
+preferences:
+  desired_salary: "150000"
+  currency: "USD"
+  work_mode: "Remote or Hybrid"
+  years_of_experience: 4
+
+documents:
+  resume_path: "resumes/resume.pdf"
+  cover_letter_path: ""
+
+summary: |
+  Full-stack software engineer with 4+ years of experience building Python backends,
+  TypeScript/React frontends, and LLM-powered automation workflows.
+
+# Common demographic / EEOC questions (leave as "Decline to self-identify" if preferred)
+eeo:
+  gender: "Decline to self-identify"
+  race_ethnicity: "Decline to self-identify"
+  veteran_status: "I am not a protected veteran"
+  disability_status: "I do not want to answer"
+
+# Custom Q&A hints for common screening questions
+custom_answers:
+  "How did you hear about this role?": "Company career page / Job board"
+  "Why are you interested in this company?": "Use the job description and my background summary to write a concise, genuine 2-3 sentence answer."

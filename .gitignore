@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Environment & secrets
+.env
+credentials/
+*.json
+!config/*.example.json
+
+# Personal profile & resumes
+config/profile.yaml
+resumes/*.pdf
+resumes/*.docx
+
+# Runtime logs & artifacts
+data/
+logs/
+screenshots/
+.pytest_cache/
+.ruff_cache/
