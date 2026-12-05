@@ -7,6 +7,7 @@ import pytest
 from job_bot.sheets import (
     LocalStateStore,
     _rows_from_dicts,
+    _rows_from_table,
     build_csv_export_url,
     parse_google_sheet_url,
 )
@@ -62,3 +63,30 @@ def test_local_state_store_roundtrip(tmp_path: Path) -> None:
     reloaded = LocalStateStore(state_file)
     assert reloaded.is_done("https://example.com/job/1")
     assert reloaded.get_status("https://example.com/job/1") == "applied"
+
+
+def test_rows_from_table_headerless_and_offset_headers() -> None:
+    headerless = [
+        [""],
+        ["https://jobs.example.com/a"],
+        ["https://jobs.example.com/b"],
+    ]
+    jobs, header_row, headers = _rows_from_table(headerless, "url", "status")
+    assert header_row is None
+    assert headers == []
+    assert [(j.row_number, j.url) for j in jobs] == [
+        (2, "https://jobs.example.com/a"),
+        (3, "https://jobs.example.com/b"),
+    ]
+
+    offset = [
+        ["My Job Tracker"],
+        ["Company", "Link", "Status"],
+        ["Acme", "https://jobs.example.com/c", ""],
+    ]
+    jobs2, header_row2, _ = _rows_from_table(offset, "url", "status")
+    assert header_row2 == 2
+    assert len(jobs2) == 1
+    assert jobs2[0].row_number == 3
+    assert jobs2[0].company == "Acme"
+    assert jobs2[0].url == "https://jobs.example.com/c"

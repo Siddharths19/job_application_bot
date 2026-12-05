@@ -73,6 +73,81 @@ def _find_column(headers: list[str], preferred: str, fallbacks: tuple[str, ...])
     return None
 
 
+URL_COLUMN_FALLBACKS = ("url", "link", "job_url", "job_link", "posting_url", "job posting")
+STATUS_COLUMN_FALLBACKS = ("status", "state")
+COMPANY_COLUMN_FALLBACKS = ("company", "organization", "employer")
+TITLE_COLUMN_FALLBACKS = ("title", "role", "position", "job_title")
+
+
+def _rows_from_table(
+    rows: list[list[str]],
+    url_column: str,
+    status_column: str,
+) -> tuple[list[JobRow], int | None, list[str]]:
+    """Parse a 2D sheet grid, supporting headers on any top row or headerless URL lists."""
+    if not rows:
+        return [], None, []
+
+    # 1. Look for a header row in the first 5 non-empty rows
+    header_idx: int | None = None
+    headers: list[str] = []
+    for idx, row in enumerate(rows[:5]):
+        if _find_column(row, url_column, URL_COLUMN_FALLBACKS):
+            header_idx = idx
+            headers = [cell.strip() for cell in row]
+            break
+
+    if header_idx is not None:
+        url_col = _find_column(headers, url_column, URL_COLUMN_FALLBACKS)
+        status_col = _find_column(headers, status_column, STATUS_COLUMN_FALLBACKS)
+        company_col = _find_column(headers, "company", COMPANY_COLUMN_FALLBACKS)
+        title_col = _find_column(headers, "title", TITLE_COLUMN_FALLBACKS)
+
+        url_i = headers.index(url_col) if url_col else -1
+        status_i = headers.index(status_col) if status_col else -1
+        company_i = headers.index(company_col) if company_col else -1
+        title_i = headers.index(title_col) if title_col else -1
+
+        jobs: list[JobRow] = []
+        for row_num, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
+            raw_url = row[url_i].strip() if 0 <= url_i < len(row) else ""
+            if not raw_url.startswith(("http://", "https://")):
+                continue
+            raw_dict = {
+                headers[i]: (row[i] if i < len(row) else "")
+                for i in range(len(headers))
+                if headers[i]
+            }
+            jobs.append(
+                JobRow(
+                    row_number=row_num,
+                    url=raw_url,
+                    company=row[company_i].strip() if 0 <= company_i < len(row) else "",
+                    title=row[title_i].strip() if 0 <= title_i < len(row) else "",
+                    status=row[status_i].strip() if 0 <= status_i < len(row) else "",
+                    raw=raw_dict,
+                )
+            )
+        return jobs, header_idx + 1, headers
+
+    # 2. Fallback: headerless sheet — scan each row for the first http(s) URL cell
+    jobs = []
+    for row_num, row in enumerate(rows, start=1):
+        for col_idx, cell in enumerate(row):
+            val = cell.strip()
+            if val.startswith(("http://", "https://")):
+                jobs.append(JobRow(row_number=row_num, url=val, raw={"col": col_idx + 1}))
+                break
+
+    if not jobs:
+        first_non_empty = next((r for r in rows if any(c.strip() for c in r)), [])
+        raise ValueError(
+            f"Could not find URL column '{url_column}' or any http(s) job links in sheet. "
+            f"First row values: {first_non_empty}"
+        )
+    return jobs, None, []
+
+
 def _rows_from_dicts(
     records: list[dict[str, Any]],
     url_column: str,
@@ -81,17 +156,15 @@ def _rows_from_dicts(
     if not records:
         return []
     headers = list(records[0].keys())
-    resolved_url_col = _find_column(
-        headers, url_column, ("url", "link", "job_url", "job_link", "posting_url")
-    )
+    resolved_url_col = _find_column(headers, url_column, URL_COLUMN_FALLBACKS)
     if not resolved_url_col:
         raise ValueError(
             f"Could not find URL column '{url_column}' in sheet headers: {headers}"
         )
 
-    resolved_status_col = _find_column(headers, status_column, ("status", "state"))
-    resolved_company_col = _find_column(headers, "company", ("company", "organization", "employer"))
-    resolved_title_col = _find_column(headers, "title", ("title", "role", "position", "job_title"))
+    resolved_status_col = _find_column(headers, status_column, STATUS_COLUMN_FALLBACKS)
+    resolved_company_col = _find_column(headers, "company", COMPANY_COLUMN_FALLBACKS)
+    resolved_title_col = _find_column(headers, "title", TITLE_COLUMN_FALLBACKS)
 
     jobs: list[JobRow] = []
     for idx, record in enumerate(records, start=2):  # Row 1 is header
@@ -133,6 +206,7 @@ class GoogleSheetClient:
         self.service_account_file = service_account_file or ""
         self._worksheet: Any = None
         self._headers: list[str] = []
+        self._header_row: int | None = 1
 
     @property
     def can_write_back(self) -> bool:
@@ -158,9 +232,11 @@ class GoogleSheetClient:
                 "GOOGLE_SERVICE_ACCOUNT_FILE in .env."
             )
 
-        reader = csv.DictReader(io.StringIO(resp.text))
-        records = [dict(row) for row in reader]
-        return _rows_from_dicts(records, self.url_column, self.status_column)
+        rows = list(csv.reader(io.StringIO(resp.text)))
+        jobs, header_row, headers = _rows_from_table(rows, self.url_column, self.status_column)
+        self._header_row = header_row
+        self._headers = headers
+        return jobs
 
     def _get_worksheet(self) -> Any:
         if self._worksheet is not None:
@@ -182,24 +258,25 @@ class GoogleSheetClient:
 
     def _fetch_via_gspread(self) -> list[JobRow]:
         ws = self._get_worksheet()
-        self._headers = ws.row_values(1)
-        records = ws.get_all_records()
-        return _rows_from_dicts(records, self.url_column, self.status_column)
+        rows = ws.get_all_values()
+        jobs, header_row, headers = _rows_from_table(rows, self.url_column, self.status_column)
+        self._header_row = header_row
+        self._headers = headers
+        return jobs
 
     def update_row_status(self, row_number: int, status: str) -> bool:
-        """Write status back to Google Sheet if a service account is configured."""
-        if not self.can_write_back:
+        """Write status back to Google Sheet if a service account and header row exist."""
+        if not self.can_write_back or self._header_row is None:
             return False
 
         ws = self._get_worksheet()
         if not self._headers:
-            self._headers = ws.row_values(1)
+            self._headers = ws.row_values(self._header_row)
 
-        status_col_name = _find_column(self._headers, self.status_column, ("status", "state"))
+        status_col_name = _find_column(self._headers, self.status_column, STATUS_COLUMN_FALLBACKS)
         if status_col_name is None:
-            # Append a status column header if missing
             col_idx = len(self._headers) + 1
-            ws.update_cell(1, col_idx, self.status_column)
+            ws.update_cell(self._header_row, col_idx, self.status_column)
             self._headers.append(self.status_column)
         else:
             col_idx = self._headers.index(status_col_name) + 1
