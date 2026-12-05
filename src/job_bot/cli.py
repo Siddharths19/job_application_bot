@@ -80,6 +80,9 @@ def check_profile(
 
 @app.command("run")
 def run(
+    url: Optional[str] = typer.Option(
+        None, "--url", help="Apply directly to a single job URL (skips Google Sheets)"
+    ),
     sheet_url: Optional[str] = typer.Option(None, help="Google Sheet URL (overrides .env)"),
     profile: Optional[Path] = typer.Option(None, help="Path to profile YAML"),
     mode: Optional[SubmitMode] = typer.Option(
@@ -107,15 +110,19 @@ def run(
     if headless is not None:
         settings.headless = headless
 
-    if not settings.google_sheet_url:
-        raise typer.BadParameter("Provide --sheet-url or set GOOGLE_SHEET_URL in .env")
+    if not url and not settings.google_sheet_url:
+        raise typer.BadParameter("Provide --url, --sheet-url, or set GOOGLE_SHEET_URL in .env")
 
     loaded_profile = load_profile(settings.profile_path)
-    sheet_client = GoogleSheetClient(
-        sheet_url=settings.google_sheet_url,
-        url_column=settings.sheet_url_column,
-        status_column=settings.sheet_status_column,
-        service_account_file=settings.google_service_account_file,
+    sheet_client = (
+        None
+        if url
+        else GoogleSheetClient(
+            sheet_url=settings.google_sheet_url,
+            url_column=settings.sheet_url_column,
+            status_column=settings.sheet_status_column,
+            service_account_file=settings.google_service_account_file,
+        )
     )
     state_store = LocalStateStore(settings.state_path)
     planner = LLMPlanner(settings)
@@ -128,7 +135,11 @@ def run(
         planner=planner,
         base_dir=Path.cwd(),
     )
-    results = asyncio.run(runner.run_all(limit=limit, keep_open=keep_open))
+    results = asyncio.run(
+        runner.run_url(url, keep_open=keep_open)
+        if url
+        else runner.run_all(limit=limit, keep_open=keep_open)
+    )
 
     if results:
         summary = Table(title="Run Summary")

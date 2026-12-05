@@ -323,3 +323,49 @@ async def test_runner_marks_already_applied_summary_as_applied(tmp_path: Path) -
     assert results[0].status == "applied"
     assert sheet.updated == [(2, "applied")]
     assert state.is_done("https://www.naukri.com/job-listings-291126002468")
+
+
+async def test_runner_run_url_skips_sheets_and_state_store(tmp_path: Path) -> None:
+    state = LocalStateStore(tmp_path / "state.json")
+    settings = AppSettings(_env_file=None, submit_mode=SubmitMode.AUTO, headless=True)
+    browser = FakeBrowser(
+        [
+            PageSnapshot(
+                url="https://www.wellsfargojobs.com/en/jobs/r-576870/senior-software-engineer/",
+                title="Senior Software Engineer",
+                body_text="Apply",
+                elements=[DOMElement(element_id=1, tag="button", text="Apply")],
+            ),
+            PageSnapshot(
+                url="https://www.wellsfargojobs.com/apply/done",
+                title="Done",
+                body_text="Thank you for applying",
+                elements=[],
+            ),
+        ]
+    )
+    planner = SequencePlanner(
+        [
+            PagePlan(page_state="job_description", submit_element_id=1),
+            PagePlan(page_state="confirmation", summary="Submitted"),
+        ]
+    )
+
+    runner = ApplicationRunner(
+        settings=settings,
+        profile=CandidateProfile(),
+        sheet_client=None,
+        state_store=state,
+        planner=planner,
+        base_dir=tmp_path,
+    )
+    results = await runner.run_url(
+        "https://www.wellsfargojobs.com/en/jobs/r-576870/senior-software-engineer/",
+        browser=browser,
+    )
+
+    assert len(results) == 1
+    assert results[0].status == "applied"
+    assert not state.is_done(
+        "https://www.wellsfargojobs.com/en/jobs/r-576870/senior-software-engineer/"
+    )

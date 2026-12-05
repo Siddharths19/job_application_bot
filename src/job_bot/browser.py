@@ -57,20 +57,28 @@ EXTRACT_INTERACTIVE_JS = """
     '[role="radio"]'
   ].join(', ');
 
+  for (const prev of document.querySelectorAll('[data-job-bot-id]')) {
+    prev.removeAttribute('data-job-bot-id');
+  }
+
+  const modals = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).filter(isVisible);
+  const root = modals.length > 0 ? modals[modals.length - 1] : document;
+
   const elements = [];
   let nextId = startId;
-  for (const el of document.querySelectorAll(selector)) {
+  for (const el of root.querySelectorAll(selector)) {
     if (!isVisible(el)) continue;
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
 
     const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
     const inputType = (el.getAttribute('type') || '').toLowerCase();
     const text = (el.innerText || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
 
-    // Skip generic nav links unless they look like apply/next/submit links
-    if (tag === 'a') {
+    // Skip generic nav links unless they look like action/apply/auth links or have role="button"
+    if (tag === 'a' && role !== 'button') {
       const lower = text.toLowerCase();
-      const interesting = /(apply|next|continue|submit|career|job|start)/.test(lower);
+      const interesting = /(apply|next|continue|submit|career|job|start|autofill|resume|manual|sign in|login|register|create account|upload)/.test(lower);
       if (!interesting) continue;
     }
 

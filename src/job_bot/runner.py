@@ -63,6 +63,45 @@ def is_naukri_url(url: str) -> bool:
     return host == "naukri.com" or host.endswith(".naukri.com")
 
 
+def _describe_element(snapshot: PageSnapshot, element_id: int | None) -> str:
+    """Return a readable description of an indexed DOM element."""
+    if element_id is None:
+        return "none"
+    for el in snapshot.elements:
+        if el.element_id == element_id:
+            label = el.label or el.text or el.name or el.input_type or el.tag
+            label = label.replace("\n", " ").strip()[:60]
+            return f'[{element_id}] {el.tag} "{label}"'
+    return f"[{element_id}]"
+
+
+def _log_step_plan(step: int, snapshot: PageSnapshot, plan: PagePlan) -> None:
+    """Print a readable summary of the page snapshot and LLM decision."""
+    title = (snapshot.title or "Untitled").strip()[:70]
+    console.print(f"\n  [bold cyan]Step {step}[/bold cyan] | [dim]{snapshot.url}[/dim]")
+    console.print(
+        f'    [dim]Page:[/dim] "{title}" ({len(snapshot.elements)} interactive elements, '
+        f"captcha={snapshot.has_captcha})"
+    )
+    console.print(
+        f"    [bold]Decision:[/bold] state=[magenta]{plan.page_state}[/magenta] | "
+        f"{plan.summary or 'No summary'}"
+    )
+    if plan.actions:
+        console.print(f"    [dim]Planned actions ({len(plan.actions)}):[/dim]")
+        for action in plan.actions:
+            target = _describe_element(snapshot, action.element_id)
+            detail = f" -> '{action.value[:50]}'" if action.value else ""
+            reason = f" ({action.reason})" if action.reason else ""
+            console.print(f"      - {action.action.value} {target}{detail}{reason}")
+    if plan.next_element_id is not None:
+        console.print(f"    [cyan]Next click:[/cyan] {_describe_element(snapshot, plan.next_element_id)}")
+    if plan.submit_element_id is not None:
+        console.print(
+            f"    [yellow]Submit target:[/yellow] {_describe_element(snapshot, plan.submit_element_id)}"
+        )
+
+
 class ApplicationRunner:
     """Iterates through Google Sheet job links and drives the LLM + Browser loop."""
 
@@ -70,7 +109,7 @@ class ApplicationRunner:
         self,
         settings: AppSettings,
         profile: CandidateProfile,
-        sheet_client: GoogleSheetClient,
+        sheet_client: GoogleSheetClient | None,
         state_store: LocalStateStore,
         planner: PlannerProtocol,
         base_dir: Path | None = None,
@@ -99,16 +138,29 @@ class ApplicationRunner:
         limit: int | None = None,
         keep_open: bool = False,
     ) -> list[JobRunResult]:
+        if self.sheet_client is None:
+            raise ValueError("sheet_client is required for run_all()")
         jobs = self.sheet_client.fetch_jobs()
         pending = self.filter_pending_jobs(jobs)
+        skipped_count = len(jobs) - len(pending)
         if limit is not None:
             pending = pending[:limit]
+
+        console.print(
+            f"[dim]Config: provider={self.settings.llm_provider.value} | "
+            f"mode={self.settings.submit_mode.value} | "
+            f"max_steps={self.settings.max_steps_per_job} | "
+            f"headless={self.settings.headless}[/dim]"
+        )
+        console.print(
+            f"[cyan]Sheet:[/cyan] {len(jobs)} total | {skipped_count} already done | "
+            f"{len(pending)} queued for this run"
+        )
 
         if not pending:
             console.print("[yellow]No pending job links found to process.[/yellow]")
             return []
 
-        console.print(f"[bold cyan]Found {len(pending)} pending job(s) to process.[/bold cyan]")
         results: list[JobRunResult] = []
 
         if browser is not None:
@@ -128,6 +180,37 @@ class ApplicationRunner:
                 self.prompt_fn("\nPress Enter to close the browser...")
         return results
 
+    async def run_url(
+        self,
+        url: str,
+        browser: BrowserProtocol | None = None,
+        keep_open: bool = False,
+    ) -> list[JobRunResult]:
+        """Run the application flow for a single direct URL without reading/writing Sheets."""
+        job = JobRow(row_number=1, url=url)
+        console.print(
+            f"[dim]Config: provider={self.settings.llm_provider.value} | "
+            f"mode={self.settings.submit_mode.value} | "
+            f"max_steps={self.settings.max_steps_per_job} | "
+            f"headless={self.settings.headless}[/dim]"
+        )
+        console.rule(f"[bold]Direct URL: {url}[/bold]")
+
+        if browser is not None:
+            result = await self.apply_to_job(browser, job)
+            console.print(f"[bold]Outcome:[/bold] {result.status} ({result.note})")
+            return [result]
+
+        async with BrowserController(
+            headless=self.settings.headless,
+            slow_mo_ms=self.settings.slow_mo_ms,
+        ) as managed_browser:
+            result = await self.apply_to_job(managed_browser, job)
+            console.print(f"[bold]Outcome:[/bold] {result.status} ({result.note})")
+            if keep_open and not self.settings.headless:
+                self.prompt_fn("\nPress Enter to close the browser...")
+        return [result]
+
     async def _process_single_job(self, browser: BrowserProtocol, job: JobRow) -> JobRunResult:
         label = " | ".join(part for part in (job.company, job.title) if part) or job.url
         console.rule(f"[bold]Row {job.row_number}: {label}[/bold]")
@@ -139,9 +222,12 @@ class ApplicationRunner:
             note=result.note,
             final_url=result.final_url,
         )
-        if self.sheet_client.can_write_back:
+        if self.sheet_client and self.sheet_client.can_write_back:
             try:
-                self.sheet_client.update_row_status(job.row_number, result.status)
+                if self.sheet_client.update_row_status(job.row_number, result.status):
+                    console.print(
+                        f"  [dim]Sheet updated: row {job.row_number} status -> '{result.status}'[/dim]"
+                    )
             except Exception as exc:
                 console.print(f"[yellow]Warning: could not update Google Sheet row: {exc}[/yellow]")
 
@@ -200,6 +286,7 @@ class ApplicationRunner:
                     )
                 self._naukri_logged_in = True
 
+        console.print(f"  [dim]Navigating to:[/dim] {job.url}")
         try:
             await browser.navigate(job.url)
         except Exception as exc:
@@ -215,9 +302,9 @@ class ApplicationRunner:
         for step in range(1, self.settings.max_steps_per_job + 1):
             snapshot = await browser.capture_snapshot()
             last_url = snapshot.url
-            console.print(f"  [dim]Step {step}: {snapshot.url}[/dim]")
 
             if snapshot.has_captcha:
+                console.print(f"\n  [bold cyan]Step {step}[/bold cyan] | [dim]{snapshot.url}[/dim]")
                 decision = self._handle_human_checkpoint(
                     "CAPTCHA or human verification detected on the page."
                 )
@@ -233,6 +320,7 @@ class ApplicationRunner:
                 snapshot = await browser.capture_snapshot()
 
             plan = self.planner.plan_page(profile_data, snapshot.to_llm_dict(), history)
+            _log_step_plan(step, snapshot, plan)
             history.append(f"step {step} ({plan.page_state}): {plan.summary}")
 
             if plan.page_state == "confirmation":
@@ -241,6 +329,7 @@ class ApplicationRunner:
                     / f"row_{job.row_number}_{_slugify(job.company or 'job')}_confirmed.png"
                 )
                 await browser.save_screenshot(screenshot_path)
+                console.print(f"    [green]Saved confirmation screenshot:[/green] {screenshot_path}")
                 return JobRunResult(
                     row_number=job.row_number,
                     url=job.url,
@@ -306,6 +395,7 @@ class ApplicationRunner:
                     / f"row_{job.row_number}_{_slugify(job.company or 'job')}_pre_submit.png"
                 )
                 await browser.save_screenshot(screenshot_path)
+                console.print(f"    [dim]Saved pre-submit screenshot:[/dim] {screenshot_path}")
 
                 if self.settings.submit_mode == SubmitMode.DRY_RUN:
                     return JobRunResult(
