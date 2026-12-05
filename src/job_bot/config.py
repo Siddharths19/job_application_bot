@@ -50,6 +50,9 @@ class AppSettings(BaseSettings):
     sheet_status_column: str = "status"
     google_service_account_file: str = ""
 
+    naukri_email: str = ""
+    naukri_password: str = ""
+
     profile_path: Path = Path("config/profile.yaml")
     state_path: Path = Path("data/applied_jobs.json")
     screenshots_dir: Path = Path("screenshots")

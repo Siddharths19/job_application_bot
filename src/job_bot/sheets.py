@@ -30,7 +30,8 @@ class JobRow(BaseModel):
 
     @property
     def is_completed(self) -> bool:
-        return self.status.strip().lower() in DONE_STATUSES
+        normalized = self.status.strip().lower()
+        return normalized in DONE_STATUSES or normalized.startswith("applied")
 
 
 def parse_google_sheet_url(sheet_url: str) -> tuple[str, str | None]:
@@ -73,10 +74,20 @@ def _find_column(headers: list[str], preferred: str, fallbacks: tuple[str, ...])
     return None
 
 
-URL_COLUMN_FALLBACKS = ("url", "link", "job_url", "job_link", "posting_url", "job posting")
+URL_COLUMN_FALLBACKS = (
+    "url",
+    "link",
+    "job_url",
+    "job_link",
+    "job link",
+    "posting_url",
+    "job posting",
+    "application link",
+    "application_link",
+)
 STATUS_COLUMN_FALLBACKS = ("status", "state")
 COMPANY_COLUMN_FALLBACKS = ("company", "organization", "employer")
-TITLE_COLUMN_FALLBACKS = ("title", "role", "position", "job_title")
+TITLE_COLUMN_FALLBACKS = ("title", "role", "position", "job_title", "job title")
 
 
 def _rows_from_table(

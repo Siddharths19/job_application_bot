@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlparse
 
 from pydantic import BaseModel
 from rich.console import Console
@@ -29,6 +30,7 @@ class PlannerProtocol(Protocol):
 
 class BrowserProtocol(Protocol):
     async def navigate(self, url: str) -> None: ...
+    async def login_naukri(self, email: str, password: str) -> bool: ...
     async def capture_snapshot(self) -> PageSnapshot: ...
     async def execute_action(
         self,
@@ -55,6 +57,12 @@ def _slugify(value: str) -> str:
     return cleaned[:48] or "job"
 
 
+def is_naukri_url(url: str) -> bool:
+    """Return True if the URL belongs to naukri.com."""
+    host = (urlparse(url).hostname or "").lower()
+    return host == "naukri.com" or host.endswith(".naukri.com")
+
+
 class ApplicationRunner:
     """Iterates through Google Sheet job links and drives the LLM + Browser loop."""
 
@@ -75,6 +83,7 @@ class ApplicationRunner:
         self.planner = planner
         self.base_dir = base_dir or Path.cwd()
         self.prompt_fn = prompt_fn
+        self._naukri_logged_in = False
 
     def filter_pending_jobs(self, jobs: list[JobRow]) -> list[JobRow]:
         pending: list[JobRow] = []
@@ -88,6 +97,7 @@ class ApplicationRunner:
         self,
         browser: BrowserProtocol | None = None,
         limit: int | None = None,
+        keep_open: bool = False,
     ) -> list[JobRunResult]:
         jobs = self.sheet_client.fetch_jobs()
         pending = self.filter_pending_jobs(jobs)
@@ -114,6 +124,8 @@ class ApplicationRunner:
             for job in pending:
                 result = await self._process_single_job(managed_browser, job)
                 results.append(result)
+            if keep_open and not self.settings.headless:
+                self.prompt_fn("\nPress Enter to close the browser...")
         return results
 
     async def _process_single_job(self, browser: BrowserProtocol, job: JobRow) -> JobRunResult:
@@ -136,6 +148,28 @@ class ApplicationRunner:
         console.print(f"[bold]Outcome:[/bold] {result.status} ({result.note})")
         return result
 
+    async def _ensure_naukri_login(self, browser: BrowserProtocol) -> bool:
+        """Log into Naukri.com once per session when credentials are configured."""
+        if self._naukri_logged_in:
+            return True
+        if not self.settings.naukri_email or not self.settings.naukri_password:
+            return False
+
+        console.print("  [cyan]Logging into Naukri.com with configured credentials...[/cyan]")
+        try:
+            logged_in = await browser.login_naukri(
+                self.settings.naukri_email,
+                self.settings.naukri_password,
+            )
+        except Exception as exc:
+            console.print(f"  [yellow]Naukri login attempt failed: {exc}[/yellow]")
+            return False
+
+        if logged_in:
+            self._naukri_logged_in = True
+            console.print("  [green]Naukri.com login succeeded.[/green]")
+        return logged_in
+
     async def apply_to_job(self, browser: BrowserProtocol, job: JobRow) -> JobRunResult:
         profile_data = self.profile.to_prompt_dict(base_dir=self.base_dir)
         resume_path = self.profile.resolve_resume_path(base_dir=self.base_dir)
@@ -143,6 +177,28 @@ class ApplicationRunner:
         history: list[str] = []
         submitted = False
         last_url = job.url
+        naukri_login_retried = False
+
+        if (
+            is_naukri_url(job.url)
+            and not self._naukri_logged_in
+            and self.settings.naukri_email
+            and self.settings.naukri_password
+        ):
+            if not await self._ensure_naukri_login(browser):
+                decision = self._handle_human_checkpoint(
+                    "Automatic Naukri.com login did not complete (check credentials, OTP, or CAPTCHA)."
+                )
+                if decision == "skip":
+                    return JobRunResult(
+                        row_number=job.row_number,
+                        url=job.url,
+                        status="needs_human",
+                        note="Naukri.com login requires manual intervention",
+                        final_url=last_url,
+                        steps_taken=0,
+                    )
+                self._naukri_logged_in = True
 
         try:
             await browser.navigate(job.url)
@@ -197,6 +253,20 @@ class ApplicationRunner:
             if plan.page_state in {"login_required", "captcha_or_verification"} or any(
                 a.action == ActionType.NEEDS_HUMAN for a in plan.actions
             ):
+                if (
+                    plan.page_state == "login_required"
+                    and is_naukri_url(last_url)
+                    and not naukri_login_retried
+                    and self.settings.naukri_email
+                    and self.settings.naukri_password
+                ):
+                    naukri_login_retried = True
+                    self._naukri_logged_in = False
+                    if await self._ensure_naukri_login(browser):
+                        await browser.navigate(job.url)
+                        history.append("re-authenticated on naukri.com")
+                        continue
+
                 reason = next(
                     (a.reason or a.value for a in plan.actions if a.action == ActionType.NEEDS_HUMAN),
                     plan.summary or f"Manual step required ({plan.page_state})",
@@ -215,14 +285,19 @@ class ApplicationRunner:
 
             made_progress = False
             for action in plan.actions:
-                log_msg = await browser.execute_action(
-                    action,
-                    resume_path=resume_path,
-                    cover_letter_path=cover_letter_path,
-                )
-                console.print(f"    • {log_msg}")
+                try:
+                    log_msg = await browser.execute_action(
+                        action,
+                        resume_path=resume_path,
+                        cover_letter_path=cover_letter_path,
+                    )
+                except Exception as exc:
+                    log_msg = f"action failed ({action.action} [{action.element_id}]): {exc}"
+                    console.print(f"    [yellow]• {log_msg}[/yellow]")
+                else:
+                    console.print(f"    • {log_msg}")
+                    made_progress = True
                 history.append(log_msg)
-                made_progress = True
 
             if plan.submit_element_id is not None:
                 await browser.highlight_element(plan.submit_element_id)
@@ -256,15 +331,25 @@ class ApplicationRunner:
                             steps_taken=step,
                         )
 
-                await browser.click_element_by_id(plan.submit_element_id)
-                submitted = True
-                history.append(f"clicked submit [{plan.submit_element_id}]")
+                try:
+                    await browser.click_element_by_id(plan.submit_element_id)
+                    submitted = True
+                    history.append(f"clicked submit [{plan.submit_element_id}]")
+                except Exception as exc:
+                    msg = f"click submit [{plan.submit_element_id}] failed: {exc}"
+                    console.print(f"    [yellow]• {msg}[/yellow]")
+                    history.append(msg)
                 continue
 
             if plan.next_element_id is not None:
-                await browser.click_element_by_id(plan.next_element_id)
-                history.append(f"clicked next [{plan.next_element_id}]")
-                made_progress = True
+                try:
+                    await browser.click_element_by_id(plan.next_element_id)
+                    history.append(f"clicked next [{plan.next_element_id}]")
+                    made_progress = True
+                except Exception as exc:
+                    msg = f"click next [{plan.next_element_id}] failed: {exc}"
+                    console.print(f"    [yellow]• {msg}[/yellow]")
+                    history.append(msg)
                 continue
 
             if submitted:
@@ -278,6 +363,15 @@ class ApplicationRunner:
                 )
 
             if not made_progress:
+                if "already applied" in (plan.summary or "").lower():
+                    return JobRunResult(
+                        row_number=job.row_number,
+                        url=job.url,
+                        status="applied",
+                        note=plan.summary,
+                        final_url=last_url,
+                        steps_taken=step,
+                    )
                 return JobRunResult(
                     row_number=job.row_number,
                     url=job.url,

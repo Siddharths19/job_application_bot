@@ -181,8 +181,76 @@ class BrowserController:
 
     async def navigate(self, url: str) -> None:
         assert self.page is not None
+        if self._context is not None:
+            for extra_page in list(self._context.pages):
+                if extra_page is not self.page:
+                    try:
+                        await extra_page.close()
+                    except Exception:
+                        pass
         await self.page.goto(url, wait_until="domcontentloaded", timeout=45_000)
         await self._wait_for_settle()
+
+    async def _first_visible_locator(self, selectors: tuple[str, ...]) -> Any | None:
+        assert self.page is not None
+        for selector in selectors:
+            locator = self.page.locator(selector).first
+            try:
+                if await locator.is_visible(timeout=1_500):
+                    return locator
+            except Exception:
+                continue
+        return None
+
+    async def login_naukri(self, email: str, password: str) -> bool:
+        """Sign into Naukri.com using configured credentials. Returns True if logged in."""
+        assert self.page is not None
+        if not email or not password:
+            return False
+
+        await self.navigate("https://www.naukri.com/nlogin/login")
+        if "/nlogin/login" not in self.page.url.lower():
+            return True
+
+        email_input = await self._first_visible_locator(
+            (
+                "#usernameField",
+                'input[placeholder*="Email" i]',
+                'input[placeholder*="Username" i]',
+                'input[type="email"]',
+            )
+        )
+        password_input = await self._first_visible_locator(
+            (
+                "#passwordField",
+                'input[type="password"]',
+                'input[placeholder*="Password" i]',
+            )
+        )
+        submit_btn = await self._first_visible_locator(
+            (
+                'button[type="submit"]',
+                'button:has-text("Login")',
+            )
+        )
+
+        if not email_input or not password_input or not submit_btn:
+            return False
+
+        await email_input.fill(email, timeout=5_000)
+        await password_input.fill(password, timeout=5_000)
+        await submit_btn.click(timeout=10_000)
+
+        try:
+            await self.page.wait_for_url(
+                lambda url: "/nlogin/login" not in url.lower(),
+                timeout=10_000,
+            )
+        except Exception:
+            pass
+
+        await self._wait_for_settle()
+        return "/nlogin/login" not in self.page.url.lower()
 
     async def _wait_for_settle(self) -> None:
         assert self.page is not None
@@ -192,8 +260,20 @@ class BrowserController:
             pass
         await asyncio.sleep(0.8)
 
+    async def _switch_to_latest_tab_if_opened(self) -> bool:
+        """Switch self.page to the newest open tab if another tab was opened."""
+        if self._context is None or not self._context.pages:
+            return False
+        latest = self._context.pages[-1]
+        if latest is not self.page:
+            self.page = latest
+            await self._wait_for_settle()
+            return True
+        return False
+
     async def capture_snapshot(self) -> PageSnapshot:
         """Inspect main page and accessible iframes to collect interactive elements."""
+        await self._switch_to_latest_tab_if_opened()
         assert self.page is not None
         self._element_frames.clear()
 
@@ -306,16 +386,20 @@ class BrowserController:
         """Click an element, handling potential new-tab popups."""
         assert self._context is not None
         assert self.page is not None
-        pages_before = len(self._context.pages)
         await locator.click(timeout=10_000)
         await asyncio.sleep(1.0)
-        if len(self._context.pages) > pages_before:
-            self.page = self._context.pages[-1]
-        await self._wait_for_settle()
+        if not await self._switch_to_latest_tab_if_opened():
+            await self._wait_for_settle()
+            await self._switch_to_latest_tab_if_opened()
 
     async def click_element_by_id(self, element_id: int) -> None:
         locator = self._locator_for(element_id)
-        await locator.scroll_into_view_if_needed(timeout=5_000)
+        if await locator.count() == 0:
+            raise LookupError(f"Element [{element_id}] is no longer present in the DOM")
+        try:
+            await locator.scroll_into_view_if_needed(timeout=2_500)
+        except Exception:
+            pass
         await self._click_and_follow(locator)
 
     async def highlight_element(self, element_id: int) -> None:

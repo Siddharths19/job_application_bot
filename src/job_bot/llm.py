@@ -65,14 +65,15 @@ Your job is to return a valid JSON object matching the PagePlan schema to advanc
 
 Rules:
 - Only use facts present in the candidate profile or resume_text. Never invent employers, degrees, certifications, or legal statuses.
-- If the page is a job description / landing page with an "Apply" / "Apply Now" / "Apply for this job" button or link, set `page_state="job_description"` and set `next_element_id` to that button/link's `element_id`.
+- IMPORTANT: If the page shows a final application confirmation ("Thank you for applying", "Application received", etc.) OR indicates the candidate has already applied (e.g. an "Applied" badge/status with no Apply button, "Already applied", "You have already applied"), ALWAYS set `page_state="confirmation"` and return an empty `actions` list (do NOT set `page_state="job_description"` or `"other"`).
+- IMPORTANT: A portal redirect/handoff notice (for example, Naukri `myapply/showAcp` or a message saying "redirecting you to the company website to complete your application") is NOT a confirmation! If there is a link/button to continue to the company site, set `page_state="job_description"` and `next_element_id` to that link/button; otherwise set `page_state="other"` and `actions=[{"action": "wait", "reason": "Waiting for external redirect"}]`.
+- If the page is a job description / landing page with an active "Apply" / "Apply Now" / "Apply for this job" button or link, set `page_state="job_description"` and set `next_element_id` to that button/link's `element_id`.
 - If the page is an application form:
   - Fill all visible, unfilled fields that match candidate info (`action="fill"` for text/email/phone/url/number/textarea, `action="select"` for `<select>` or dropdowns using the closest matching option text, `action="check"` for radio/checkbox selections, `action="upload_resume"` for resume `<input type="file">`, `action="upload_cover_letter"` for cover letter `<input type="file">`).
   - Skip fields that already contain the right value.
   - For open-ended questions (e.g., "Why do you want to work here?"), write a concise, truthful 2-4 sentence response grounded in the candidate's summary/resume and the job posting text.
   - If there is a multi-step "Next" / "Continue" / "Save & Continue" button, set `next_element_id` to its `element_id` and leave `submit_element_id` null.
   - Only set `submit_element_id` to the final "Submit" / "Submit Application" button when all required visible fields are filled (or included in `actions`). Never set both `next_element_id` and `submit_element_id`.
-- If the page shows a confirmation message ("Thank you for applying", "Application received", etc.), set `page_state="confirmation"` and return an empty `actions` list.
 - If the page requires signing in / creating an account / 2FA, set `page_state="login_required"` and add a `needs_human` action explaining why.
 - If the page has a CAPTCHA, human verification, or anti-bot gate, set `page_state="captcha_or_verification"` and add a `needs_human` action. Never attempt to solve or bypass CAPTCHAs.
 - Always respond with valid JSON matching the PagePlan schema and nothing else.

@@ -90,6 +90,9 @@ def run(
     ),
     limit: Optional[int] = typer.Option(None, min=1, help="Max number of pending jobs to process"),
     headless: Optional[bool] = typer.Option(None, help="Run browser headless (default from .env)"),
+    keep_open: bool = typer.Option(
+        False, "--keep-open", help="Wait for Enter before closing the browser after finishing"
+    ),
 ) -> None:
     """Pick job links from Google Sheets one by one and fill out applications."""
     settings = AppSettings()
@@ -125,7 +128,7 @@ def run(
         planner=planner,
         base_dir=Path.cwd(),
     )
-    results = asyncio.run(runner.run_all(limit=limit))
+    results = asyncio.run(runner.run_all(limit=limit, keep_open=keep_open))
 
     if results:
         summary = Table(title="Run Summary")

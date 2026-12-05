@@ -5,7 +5,7 @@ from pathlib import Path
 from job_bot.browser import DOMElement, PageSnapshot
 from job_bot.config import AppSettings, CandidateProfile, SubmitMode
 from job_bot.llm import ActionType, FieldAction, PagePlan
-from job_bot.runner import ApplicationRunner
+from job_bot.runner import ApplicationRunner, is_naukri_url
 from job_bot.sheets import JobRow, LocalStateStore
 
 
@@ -24,16 +24,22 @@ class FakeSheetClient:
 
 
 class FakeBrowser:
-    def __init__(self, snapshots: list[PageSnapshot]) -> None:
+    def __init__(self, snapshots: list[PageSnapshot], naukri_login_ok: bool = True) -> None:
         self.snapshots = list(snapshots)
         self.index = 0
         self.navigated: list[str] = []
         self.executed: list[FieldAction] = []
         self.clicked: list[int] = []
         self.screenshots: list[Path] = []
+        self.naukri_logins: list[tuple[str, str]] = []
+        self.naukri_login_ok = naukri_login_ok
 
     async def navigate(self, url: str) -> None:
         self.navigated.append(url)
+
+    async def login_naukri(self, email: str, password: str) -> bool:
+        self.naukri_logins.append((email, password))
+        return self.naukri_login_ok
 
     async def capture_snapshot(self) -> PageSnapshot:
         snap = self.snapshots[min(self.index, len(self.snapshots) - 1)]
@@ -216,3 +222,104 @@ async def test_runner_pauses_cleanly_on_captcha_in_headless_mode(tmp_path: Path)
 
     assert results[0].status == "needs_human"
     assert planner.calls == 0
+
+
+def test_is_naukri_url_matches_naukri_domains() -> None:
+    assert is_naukri_url("https://www.naukri.com/job-listings-291126002468")
+    assert is_naukri_url("https://naukri.com/nlogin/login")
+    assert not is_naukri_url("https://example.com/?next=naukri.com")
+
+
+async def test_runner_logs_into_naukri_once_before_applying(tmp_path: Path) -> None:
+    jobs = [
+        JobRow(row_number=2, url="https://www.naukri.com/job-listings-291126002468"),
+        JobRow(row_number=3, url="https://www.naukri.com/job-listings-291126002469"),
+    ]
+    sheet = FakeSheetClient(jobs)
+    state = LocalStateStore(tmp_path / "state.json")
+    settings = AppSettings(
+        _env_file=None,
+        submit_mode=SubmitMode.AUTO,
+        screenshots_dir=tmp_path / "shots",
+        headless=True,
+        naukri_email="user@example.com",
+        naukri_password="secret",
+    )
+    browser = FakeBrowser(
+        [
+            PageSnapshot(
+                url="https://www.naukri.com/job-listings-291126002468",
+                title="Naukri Job",
+                body_text="Apply on Naukri",
+                elements=[DOMElement(element_id=1, tag="button", text="Apply")],
+            ),
+            PageSnapshot(
+                url="https://www.naukri.com/job-listings-291126002468",
+                title="Applied",
+                body_text="You have successfully applied",
+                elements=[],
+            ),
+        ]
+    )
+    planner = SequencePlanner(
+        [
+            PagePlan(page_state="job_description", submit_element_id=1),
+            PagePlan(page_state="confirmation", summary="Applied"),
+        ]
+    )
+
+    runner = ApplicationRunner(
+        settings=settings,
+        profile=CandidateProfile(),
+        sheet_client=sheet,  # type: ignore[arg-type]
+        state_store=state,
+        planner=planner,
+        base_dir=tmp_path,
+    )
+    results = await runner.run_all(browser=browser)
+
+    assert browser.naukri_logins == [("user@example.com", "secret")]
+    assert browser.navigated == [
+        "https://www.naukri.com/job-listings-291126002468",
+        "https://www.naukri.com/job-listings-291126002469",
+    ]
+    assert [r.status for r in results] == ["applied", "applied"]
+
+
+async def test_runner_marks_already_applied_summary_as_applied(tmp_path: Path) -> None:
+    jobs = [JobRow(row_number=2, url="https://www.naukri.com/job-listings-291126002468")]
+    sheet = FakeSheetClient(jobs)
+    state = LocalStateStore(tmp_path / "state.json")
+    settings = AppSettings(_env_file=None, headless=True)
+    browser = FakeBrowser(
+        [
+            PageSnapshot(
+                url="https://www.naukri.com/job-listings-291126002468",
+                title="Naukri Job",
+                body_text="Applied",
+                elements=[],
+            )
+        ]
+    )
+    planner = SequencePlanner(
+        [
+            PagePlan(
+                page_state="job_description",
+                summary="The page indicates the candidate has already applied.",
+            )
+        ]
+    )
+
+    runner = ApplicationRunner(
+        settings=settings,
+        profile=CandidateProfile(),
+        sheet_client=sheet,  # type: ignore[arg-type]
+        state_store=state,
+        planner=planner,
+        base_dir=tmp_path,
+    )
+    results = await runner.run_all(browser=browser)
+
+    assert results[0].status == "applied"
+    assert sheet.updated == [(2, "applied")]
+    assert state.is_done("https://www.naukri.com/job-listings-291126002468")
