@@ -53,6 +53,10 @@ class AppSettings(BaseSettings):
     naukri_email: str = ""
     naukri_password: str = ""
 
+    workday_email: str = ""
+    workday_password: str = ""
+    workday_accounts_path: Path = Path("data/workday_accounts.json")
+
     profile_path: Path = Path("config/profile.yaml")
     state_path: Path = Path("data/applied_jobs.json")
     screenshots_dir: Path = Path("screenshots")

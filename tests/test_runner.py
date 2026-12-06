@@ -7,6 +7,7 @@ from job_bot.config import AppSettings, CandidateProfile, SubmitMode
 from job_bot.llm import ActionType, FieldAction, PagePlan
 from job_bot.runner import ApplicationRunner, is_naukri_url
 from job_bot.sheets import JobRow, LocalStateStore
+from job_bot.workday import WorkdayAccountStore
 
 
 class FakeSheetClient:
@@ -24,7 +25,12 @@ class FakeSheetClient:
 
 
 class FakeBrowser:
-    def __init__(self, snapshots: list[PageSnapshot], naukri_login_ok: bool = True) -> None:
+    def __init__(
+        self,
+        snapshots: list[PageSnapshot],
+        naukri_login_ok: bool = True,
+        workday_auth_result: str = "created",
+    ) -> None:
         self.snapshots = list(snapshots)
         self.index = 0
         self.navigated: list[str] = []
@@ -33,6 +39,8 @@ class FakeBrowser:
         self.screenshots: list[Path] = []
         self.naukri_logins: list[tuple[str, str]] = []
         self.naukri_login_ok = naukri_login_ok
+        self.workday_auth_calls: list[tuple[str, str, bool]] = []
+        self.workday_auth_result = workday_auth_result
 
     async def navigate(self, url: str) -> None:
         self.navigated.append(url)
@@ -40,6 +48,15 @@ class FakeBrowser:
     async def login_naukri(self, email: str, password: str) -> bool:
         self.naukri_logins.append((email, password))
         return self.naukri_login_ok
+
+    async def authenticate_workday(
+        self,
+        email: str,
+        password: str,
+        create_if_missing: bool = False,
+    ) -> str:
+        self.workday_auth_calls.append((email, password, create_if_missing))
+        return self.workday_auth_result
 
     async def capture_snapshot(self) -> PageSnapshot:
         snap = self.snapshots[min(self.index, len(self.snapshots) - 1)]
@@ -369,3 +386,72 @@ async def test_runner_run_url_skips_sheets_and_state_store(tmp_path: Path) -> No
     assert not state.is_done(
         "https://www.wellsfargojobs.com/en/jobs/r-576870/senior-software-engineer/"
     )
+
+
+async def test_runner_workday_creates_then_reuses_saved_account(tmp_path: Path) -> None:
+    wd_url = "https://wd1.myworkdaysite.com/recruiting/wf/WellsFargoJobs/job/Bengaluru-India/SWE_R-1"
+    tenant = "wd1.myworkdaysite.com/recruiting/wf/WellsFargoJobs"
+    state = LocalStateStore(tmp_path / "state.json")
+    wd_store = WorkdayAccountStore(tmp_path / "workday_accounts.json")
+    settings = AppSettings(
+        _env_file=None,
+        submit_mode=SubmitMode.AUTO,
+        headless=True,
+        workday_email="aasif@example.com",
+        workday_password="Secret#123",
+    )
+
+    # First run: no saved account -> creates account and saves it
+    browser1 = FakeBrowser(
+        [
+            PageSnapshot(url=wd_url, title="Sign In", body_text="Sign In", elements=[]),
+            PageSnapshot(url=wd_url, title="Done", body_text="Thank you", elements=[]),
+        ],
+        workday_auth_result="created",
+    )
+    planner1 = SequencePlanner(
+        [
+            PagePlan(page_state="login_required", summary="Workday sign in"),
+            PagePlan(page_state="confirmation", summary="Submitted"),
+        ]
+    )
+    runner1 = ApplicationRunner(
+        settings=settings,
+        profile=CandidateProfile(),
+        sheet_client=None,
+        state_store=state,
+        planner=planner1,
+        base_dir=tmp_path,
+        workday_store=wd_store,
+    )
+    res1 = await runner1.run_url(wd_url, browser=browser1)
+    assert res1[0].status == "applied"
+    assert browser1.workday_auth_calls == [("aasif@example.com", "Secret#123", True)]
+    assert wd_store.get(tenant) is not None
+
+    # Second run: saved account exists -> signs in without create_if_missing
+    browser2 = FakeBrowser(
+        [
+            PageSnapshot(url=wd_url, title="Sign In", body_text="Sign In", elements=[]),
+            PageSnapshot(url=wd_url, title="Done", body_text="Thank you", elements=[]),
+        ],
+        workday_auth_result="signed_in",
+    )
+    planner2 = SequencePlanner(
+        [
+            PagePlan(page_state="login_required", summary="Workday sign in"),
+            PagePlan(page_state="confirmation", summary="Submitted"),
+        ]
+    )
+    runner2 = ApplicationRunner(
+        settings=settings,
+        profile=CandidateProfile(),
+        sheet_client=None,
+        state_store=state,
+        planner=planner2,
+        base_dir=tmp_path,
+        workday_store=wd_store,
+    )
+    res2 = await runner2.run_url(wd_url, browser=browser2)
+    assert res2[0].status == "applied"
+    assert browser2.workday_auth_calls == [("aasif@example.com", "Secret#123", False)]

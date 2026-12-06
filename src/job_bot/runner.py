@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +16,7 @@ from job_bot.browser import BrowserController, PageSnapshot
 from job_bot.config import AppSettings, CandidateProfile, SubmitMode
 from job_bot.llm import ActionType, FieldAction, PagePlan
 from job_bot.sheets import GoogleSheetClient, JobRow, LocalStateStore
+from job_bot.workday import WorkdayAccountStore, extract_workday_tenant_key, is_workday_url
 
 console = Console()
 
@@ -31,6 +33,12 @@ class PlannerProtocol(Protocol):
 class BrowserProtocol(Protocol):
     async def navigate(self, url: str) -> None: ...
     async def login_naukri(self, email: str, password: str) -> bool: ...
+    async def authenticate_workday(
+        self,
+        email: str,
+        password: str,
+        create_if_missing: bool = False,
+    ) -> str: ...
     async def capture_snapshot(self) -> PageSnapshot: ...
     async def execute_action(
         self,
@@ -114,6 +122,7 @@ class ApplicationRunner:
         planner: PlannerProtocol,
         base_dir: Path | None = None,
         prompt_fn: Callable[[str], str] = input,
+        workday_store: WorkdayAccountStore | None = None,
     ) -> None:
         self.settings = settings
         self.profile = profile
@@ -122,6 +131,7 @@ class ApplicationRunner:
         self.planner = planner
         self.base_dir = base_dir or Path.cwd()
         self.prompt_fn = prompt_fn
+        self.workday_store = workday_store or WorkdayAccountStore(settings.workday_accounts_path)
         self._naukri_logged_in = False
 
     def filter_pending_jobs(self, jobs: list[JobRow]) -> list[JobRow]:
@@ -256,6 +266,61 @@ class ApplicationRunner:
             console.print("  [green]Naukri.com login succeeded.[/green]")
         return logged_in
 
+    async def _handle_workday_auth(self, browser: BrowserProtocol, page_url: str) -> str:
+        """Sign into or create a Workday account for the page's company tenant."""
+        tenant_key = extract_workday_tenant_key(page_url)
+        if not tenant_key:
+            return "human"
+
+        existing = self.workday_store.get(tenant_key)
+        if existing and existing.get("email") and existing.get("password"):
+            email = str(existing["email"])
+            password = str(existing["password"])
+            console.print(
+                f"    [cyan]Workday auth:[/cyan] Found saved account for '{tenant_key}' ({email}) — signing in..."
+            )
+            status = await browser.authenticate_workday(email, password, create_if_missing=False)
+            if status == "signed_in":
+                console.print(f"    [green]Workday sign-in succeeded for '{tenant_key}'.[/green]")
+                return "continue"
+            console.print(
+                f"    [yellow]Workday sign-in returned '{status}' for '{tenant_key}'.[/yellow]"
+            )
+            return "human"
+
+        email = self.settings.workday_email or self.profile.personal.email
+        password = self.settings.workday_password
+        if not email or not password:
+            return "human"
+
+        console.print(
+            f"    [cyan]Workday auth:[/cyan] No saved account for '{tenant_key}' — creating account ({email})..."
+        )
+        status = await browser.authenticate_workday(email, password, create_if_missing=True)
+        if status in {"created", "signed_in"}:
+            self.workday_store.save_account(tenant_key, email, password, verified=True)
+            console.print(
+                f"    [green]Workday account ready ({status}); saved to {self.workday_store.path}.[/green]"
+            )
+            return "continue"
+
+        if status == "needs_human":
+            decision = self._handle_human_checkpoint(
+                f"Complete Workday verification/sign-in for '{tenant_key}' in the browser."
+            )
+            if decision == "skip":
+                return "skip"
+            self.workday_store.save_account(tenant_key, email, password, verified=True)
+            console.print(
+                f"    [green]Saved Workday account for '{tenant_key}' to {self.workday_store.path}.[/green]"
+            )
+            return "continue"
+
+        console.print(
+            f"    [yellow]Workday account creation returned '{status}' for '{tenant_key}'.[/yellow]"
+        )
+        return "human"
+
     async def apply_to_job(self, browser: BrowserProtocol, job: JobRow) -> JobRunResult:
         profile_data = self.profile.to_prompt_dict(base_dir=self.base_dir)
         resume_path = self.profile.resolve_resume_path(base_dir=self.base_dir)
@@ -264,6 +329,7 @@ class ApplicationRunner:
         submitted = False
         last_url = job.url
         naukri_login_retried = False
+        stalled_retries = 0
 
         if (
             is_naukri_url(job.url)
@@ -355,6 +421,21 @@ class ApplicationRunner:
                         await browser.navigate(job.url)
                         history.append("re-authenticated on naukri.com")
                         continue
+
+                if plan.page_state == "login_required" and is_workday_url(last_url):
+                    wd_outcome = await self._handle_workday_auth(browser, last_url)
+                    if wd_outcome == "continue":
+                        history.append(f"authenticated on Workday ({last_url})")
+                        continue
+                    if wd_outcome == "skip":
+                        return JobRunResult(
+                            row_number=job.row_number,
+                            url=job.url,
+                            status="needs_human",
+                            note="Workday authentication requires manual intervention",
+                            final_url=last_url,
+                            steps_taken=step,
+                        )
 
                 reason = next(
                     (a.reason or a.value for a in plan.actions if a.action == ActionType.NEEDS_HUMAN),
@@ -462,6 +543,13 @@ class ApplicationRunner:
                         final_url=last_url,
                         steps_taken=step,
                     )
+                if stalled_retries < 1:
+                    stalled_retries += 1
+                    console.print(
+                        "    [dim]No actionable elements yet; waiting briefly and re-snapshotting...[/dim]"
+                    )
+                    await asyncio.sleep(2.0)
+                    continue
                 return JobRunResult(
                     row_number=job.row_number,
                     url=job.url,

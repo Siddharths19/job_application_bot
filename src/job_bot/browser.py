@@ -15,11 +15,13 @@ EXTRACT_INTERACTIVE_JS = """
 (startId) => {
   const isVisible = (el) => {
     if (!el) return false;
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    const inputType = (el.getAttribute && el.getAttribute('type') || '').toLowerCase();
+    if (tag === 'input' && inputType === 'file') return true;
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
       return false;
     }
-    if (el.type === 'file') return true;
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
@@ -201,8 +203,20 @@ class BrowserController:
 
     async def _first_visible_locator(self, selectors: tuple[str, ...]) -> Any | None:
         assert self.page is not None
+        scope: Any = self.page
+        modals = self.page.locator('[role="dialog"], [aria-modal="true"]')
+        try:
+            modal_count = await modals.count()
+            for idx in range(modal_count - 1, -1, -1):
+                candidate = modals.nth(idx)
+                if await candidate.is_visible(timeout=300):
+                    scope = candidate
+                    break
+        except Exception:
+            pass
+
         for selector in selectors:
-            locator = self.page.locator(selector).first
+            locator = scope.locator(selector).first
             try:
                 if await locator.is_visible(timeout=1_500):
                     return locator
@@ -259,6 +273,208 @@ class BrowserController:
 
         await self._wait_for_settle()
         return "/nlogin/login" not in self.page.url.lower()
+
+    async def _fill_workday_credentials(self, email: str, password: str, is_create: bool) -> bool:
+        email_input = await self._first_visible_locator(
+            (
+                'input[data-automation-id="email"]',
+                'input[type="email"]',
+                'input[aria-label*="Email" i]',
+            )
+        )
+        password_input = await self._first_visible_locator(
+            (
+                'input[data-automation-id="password"]',
+                'input[type="password"]',
+            )
+        )
+        if not email_input or not password_input:
+            return False
+
+        await email_input.fill(email, timeout=5_000)
+        await password_input.fill(password, timeout=5_000)
+
+        if is_create:
+            verify_input = await self._first_visible_locator(
+                (
+                    'input[data-automation-id="verifyPassword"]',
+                    'input[aria-label*="Verify" i][type="password"]',
+                )
+            )
+            if verify_input:
+                await verify_input.fill(password, timeout=5_000)
+
+            terms_checkbox = await self._first_visible_locator(
+                (
+                    'input[data-automation-id="createAccountCheckbox"]',
+                    'input[type="checkbox"]',
+                )
+            )
+            if terms_checkbox:
+                try:
+                    if not await terms_checkbox.is_checked():
+                        await terms_checkbox.check(timeout=3_000)
+                except Exception:
+                    await terms_checkbox.click(timeout=3_000)
+        return True
+
+    async def _submit_workday_auth(self, is_create: bool) -> bool:
+        selectors = (
+            (
+                'button[data-automation-id="createAccountSubmitButton"]',
+                'button[type="submit"]:has-text("Create Account")',
+                'button:has-text("Create Account")',
+            )
+            if is_create
+            else (
+                'button[data-automation-id="signInSubmitButton"]',
+                'button[type="submit"]:has-text("Sign In")',
+                'button:has-text("Sign In")',
+            )
+        )
+        submit_btn = await self._first_visible_locator(selectors)
+        if not submit_btn:
+            return False
+        try:
+            await submit_btn.click(timeout=5_000)
+        except Exception:
+            await submit_btn.click(force=True, timeout=5_000)
+        await asyncio.sleep(1.5)
+        await self._wait_for_settle()
+        return True
+
+    async def _is_workday_auth_still_visible(self) -> bool:
+        return bool(
+            await self._first_visible_locator(
+                (
+                    'input[data-automation-id="email"]',
+                    'input[data-automation-id="password"]',
+                )
+            )
+        )
+
+    async def _ensure_workday_auth_form_visible(self) -> bool:
+        """Wait for Workday's login/create-account form, clicking header Sign In if needed."""
+        assert self.page is not None
+        form_selectors = (
+            'input[data-automation-id="email"], input[data-automation-id="password"], input[type="email"]'
+        )
+        try:
+            await self.page.locator(form_selectors).first.wait_for(state="visible", timeout=4_000)
+            return True
+        except Exception:
+            pass
+
+        header_sign_in = await self._first_visible_locator(
+            (
+                'button[data-automation-id="utilityButtonSignIn"]',
+                'button:has-text("Sign In")',
+                'a:has-text("Sign In")',
+            )
+        )
+        if header_sign_in:
+            await header_sign_in.click(timeout=5_000)
+            await self._wait_for_settle()
+            try:
+                await self.page.locator(form_selectors).first.wait_for(
+                    state="visible", timeout=4_000
+                )
+                return True
+            except Exception:
+                pass
+        return False
+
+    async def authenticate_workday(
+        self,
+        email: str,
+        password: str,
+        create_if_missing: bool = False,
+    ) -> str:
+        """Sign into Workday or create an account.
+
+        Returns one of: "signed_in", "created", "needs_human", "failed".
+        """
+        assert self.page is not None
+        if not email or not password:
+            return "failed"
+
+        if not await self._ensure_workday_auth_form_visible():
+            return "failed"
+
+        if create_if_missing:
+            create_link = await self._first_visible_locator(
+                (
+                    'button[data-automation-id="createAccountLink"]',
+                    'a:has-text("Create Account")',
+                    'button:has-text("Create Account")',
+                )
+            )
+            # Only click the switch link if verifyPassword isn't already visible
+            verify_visible = await self._first_visible_locator(
+                ('input[data-automation-id="verifyPassword"]',)
+            )
+            if create_link and not verify_visible:
+                await create_link.click(timeout=5_000)
+                await self._wait_for_settle()
+
+            if not await self._fill_workday_credentials(email, password, is_create=True):
+                return "failed"
+            if not await self._submit_workday_auth(is_create=True):
+                return "failed"
+
+            if not await self._is_workday_auth_still_visible():
+                return "created"
+
+            # If Workday redirected from Create Account to the Sign-In screen (verifyPassword gone),
+            # try signing in with the newly created credentials before asking for human help.
+            still_on_create = await self._first_visible_locator(
+                ('input[data-automation-id="verifyPassword"]',)
+            )
+            if still_on_create:
+                body_lower = ""
+                try:
+                    body_lower = (await self.page.inner_text("body")).lower()
+                except Exception:
+                    pass
+                if not any(
+                    hint in body_lower
+                    for hint in ("already exists", "already registered", "already in use")
+                ):
+                    return "needs_human"
+
+                # Account already exists — switch to Sign In and try with the same credentials
+                sign_in_link = await self._first_visible_locator(
+                    (
+                        'button[data-automation-id="signInLink"]',
+                        'a:has-text("Sign In")',
+                        'button:has-text("Sign In")',
+                    )
+                )
+                if sign_in_link:
+                    await sign_in_link.click(timeout=5_000)
+                    await self._wait_for_settle()
+
+        # Sign In path: if currently on Create Account (verifyPassword visible), switch to Sign In first
+        on_create_view = await self._first_visible_locator(
+            ('input[data-automation-id="verifyPassword"]',)
+        )
+        if on_create_view:
+            sign_in_link = await self._first_visible_locator(
+                (
+                    'button[data-automation-id="signInLink"]',
+                    'a:has-text("Sign In")',
+                    'button:has-text("Sign In")',
+                )
+            )
+            if sign_in_link:
+                await sign_in_link.click(timeout=5_000)
+                await self._wait_for_settle()
+
+        if not await self._fill_workday_credentials(email, password, is_create=False):
+            return "failed"
+        if not await self._submit_workday_auth(is_create=False):
+            return "failed"
+        return "signed_in" if not await self._is_workday_auth_still_visible() else "needs_human"
 
     async def _wait_for_settle(self) -> None:
         assert self.page is not None
@@ -372,17 +588,25 @@ class BrowserController:
                 await locator.click(timeout=5_000)
             return f"checked [{action.element_id}]"
 
-        if action.action == ActionType.UPLOAD_RESUME:
-            if resume_path is None or not resume_path.exists():
-                return f"skipped resume upload [{action.element_id}]: resume file not found"
-            await locator.set_input_files(str(resume_path), timeout=10_000)
-            return f"uploaded resume '{resume_path.name}' to [{action.element_id}]"
-
-        if action.action == ActionType.UPLOAD_COVER_LETTER:
-            if cover_letter_path is None or not cover_letter_path.exists():
-                return f"skipped cover letter upload [{action.element_id}]: file not found"
-            await locator.set_input_files(str(cover_letter_path), timeout=10_000)
-            return f"uploaded cover letter '{cover_letter_path.name}' to [{action.element_id}]"
+        if action.action in {ActionType.UPLOAD_RESUME, ActionType.UPLOAD_COVER_LETTER}:
+            file_path = resume_path if action.action == ActionType.UPLOAD_RESUME else cover_letter_path
+            label = "resume" if action.action == ActionType.UPLOAD_RESUME else "cover letter"
+            if file_path is None or not file_path.exists():
+                return f"skipped {label} upload [{action.element_id}]: file not found"
+            tag_name = await locator.evaluate("el => el.tagName.toLowerCase()")
+            input_type = await locator.evaluate(
+                "el => (el.getAttribute('type') || '').toLowerCase()"
+            )
+            if tag_name == "input" and input_type == "file":
+                await locator.set_input_files(str(file_path), timeout=10_000)
+            else:
+                assert self.page is not None
+                async with self.page.expect_file_chooser(timeout=5_000) as fc_info:
+                    await locator.click(timeout=5_000)
+                file_chooser = await fc_info.value
+                await file_chooser.set_files(str(file_path))
+                await self._wait_for_settle()
+            return f"uploaded {label} '{file_path.name}' to [{action.element_id}]"
 
         if action.action == ActionType.CLICK:
             await self._click_and_follow(locator)
