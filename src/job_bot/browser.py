@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,25 @@ EXTRACT_INTERACTIVE_JS = """
     return (el.getAttribute('placeholder') || el.getAttribute('name') || '').trim();
   };
 
+  // Keep enclosing headings so repeated Add buttons and row fields are distinguishable.
+  const sectionFor = (el) => {
+    const headings = [];
+    for (let node = el; node && node !== document.body; node = node.parentElement) {
+      const parent = node.parentElement;
+      if (!parent) break;
+      const named = document.getElementById(parent.getAttribute('aria-labelledby'))?.innerText;
+      let sibling = node.previousElementSibling;
+      while (sibling && !sibling.matches('legend,h1,h2,h3,h4,h5,h6,[role="heading"]')) {
+        sibling = sibling.previousElementSibling;
+      }
+      for (const text of [sibling?.innerText, named]) {
+        if (text?.trim() && !/^current value is /i.test(text.trim()) && !headings.includes(text.trim())) headings.push(text.trim());
+      }
+      if (headings.length >= 3) break;
+    }
+    return headings.reverse().join(' / ');
+  };
+
   const selector = [
     'input:not([type="hidden"])',
     'textarea',
@@ -170,6 +190,21 @@ EXTRACT_INTERACTIVE_JS = """
       options = Array.from(el.options).map(o => o.text.trim()).filter(Boolean);
     }
 
+    const ownedList = document.getElementById(el.getAttribute('aria-controls'));
+    if (ownedList && isVisible(ownedList) && el.getAttribute('aria-haspopup') === 'listbox') {
+      options = Array.from(ownedList.querySelectorAll('[role="option"]'))
+        .filter(isVisible).map(option => option.textContent.trim()).filter(Boolean);
+    }
+    const widgetId = el.getAttribute('data-uxi-multiselect-id');
+    if (widgetId && el.getAttribute('data-uxi-widget-type') === 'selectinput') {
+      const nodes = document.querySelectorAll(
+        `[data-uxi-multiselect-id="${CSS.escape(widgetId)}"] [data-automation-id="promptOption"]`
+      );
+      options = Array.from(new Set(Array.from(nodes)
+        .filter(n => isVisible(n) && !n.closest('[data-automation-id="selectedItemList"]'))
+        .map(n => n.textContent.trim()).filter(Boolean))).slice(0, 80);
+    }
+
     let currentValue = '';
     if (tag === 'select') {
       currentValue = el.options[el.selectedIndex]?.text || '';
@@ -180,13 +215,13 @@ EXTRACT_INTERACTIVE_JS = """
       currentValue = (__FILE_NAMES__)(el).join(', ');
     } else {
       currentValue = el.isContentEditable ? el.innerText : (el.value || '');
-      if (!currentValue && el.getAttribute('data-uxi-widget-type') === 'selectinput') {
-        const container = el.closest('[data-uxi-widget-type="multiselect"], [class*="multiSelect"], .css-14lkp70, [data-automation-id*="formField"]') || el.parentElement;
+      if (el.getAttribute('data-uxi-widget-type') === 'selectinput' || role === 'combobox') {
+        const container = el.closest('[data-automation-id="multiSelectContainer"], [data-uxi-widget-type="multiselect"], [class*="multiSelect"], .css-14lkp70, [data-automation-id*="formField"]') || el.parentElement;
         if (container) {
           const pills = Array.from(container.querySelectorAll('[data-automation-id="selectedItem"], [data-automation-id="multiSelectSelectedItem"], [data-uxi-widget-type="multiselectitem"]'))
             .map(p => (p.innerText || '').trim())
             .filter(Boolean);
-          if (pills.length > 0) currentValue = pills.join(', ');
+          if (pills.length || el.getAttribute('data-uxi-widget-type') === 'selectinput') currentValue = pills.join(', ');
         }
       }
     }
@@ -196,12 +231,13 @@ EXTRACT_INTERACTIVE_JS = """
       tag,
       input_type: inputType,
       role: el.getAttribute('role') || '',
-      label: getLabel(el).slice(0, 180),
+      label: getLabel(el).slice(0, 800),
       html_id: el.id || '',
       name: (el.getAttribute('name') || '').slice(0, 80),
-      required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
+      required: Boolean(el.required || el.getAttribute('aria-required') === 'true'
+        || (el.getAttribute('aria-haspopup') === 'listbox' && /\\brequired$/i.test(el.getAttribute('aria-label') || ''))),
       current_value: inputType === 'password' ? '' : currentValue,
-      section: el.closest('fieldset, section, [role="group"]')?.querySelector('legend, h1, h2, h3')?.innerText || '',
+      section: sectionFor(el),
       widget_type: el.getAttribute('data-uxi-widget-type') || el.getAttribute('aria-haspopup') || '',
       autocomplete: el.getAttribute('autocomplete') || '',
       invalid: el.getAttribute('aria-invalid') === 'true' || el.validity?.valid === false,
@@ -269,6 +305,14 @@ class PageSnapshot(BaseModel):
                 el.model_dump(exclude={"frame_url"}, exclude_none=True) for el in self.elements
             ],
         }
+
+
+def option_key(value: str) -> str:
+    """Compare option labels across case and diacritic differences."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFD", value.strip().casefold())
+        if not unicodedata.combining(ch)
+    )
 
 
 @dataclass(frozen=True)
@@ -696,6 +740,9 @@ class BrowserController:
                    if self._element_frames[item.element_id] == frame
                    and (item.tag, item.input_type, item.label, item.section, item.name)
                    == (field.tag, field.input_type, field.label, field.section, field.name)]
+        if field.input_type == "file" and len(matches) == 1:
+            # Workday's resume parser replaces its anonymous native upload input.
+            return self._locator_for(matches[0].element_id)
         if not (field.label or field.name) or len(matches) != 1:
             raise ValueError("Could not uniquely identify the remounted field")
         return self._locator_for(matches[0].element_id)
@@ -713,15 +760,18 @@ class BrowserController:
             except Exception:
                 pass
 
-    async def _pick_menu_item(self, locator: Any, frame: Frame, value: str) -> None:
+    async def _pick_menu_item(
+        self, locator: Any, frame: Frame, value: str, *, intermediate: bool = False
+    ) -> None:
         """Select an exact option in the field's frame and read the committed value."""
         owned = await locator.get_attribute("aria-controls") or await locator.get_attribute(
             "aria-owns"
         )
+        widget_id = await locator.get_attribute("data-uxi-multiselect-id")
         scope = frame
         if owned:
             scope = frame.locator(", ".join(f"[id={json.dumps(i)}]" for i in owned.split()))
-        elif await frame.locator('[role="listbox"]:visible').count() > 1:
+        elif not widget_id and await frame.locator('[role="listbox"]:visible').count() > 1:
             raise ValueError("Multiple open menus and no associated popup")
         options = scope.locator(
             '[role="option"]:visible, [role="menuitem"]:visible, '
@@ -729,21 +779,38 @@ class BrowserController:
             '[data-automation-id="promptLeafNode"]:visible, [data-uxi-widget-type="selectinputlistitem"]:visible'
         )
         target = re.compile(r"^\s*" + re.escape(value.strip()) + r"\s*$", re.IGNORECASE)
-        widget_id = await locator.get_attribute("data-uxi-multiselect-id")
         if widget_id:
             options = frame.locator(
                 f'[data-uxi-multiselect-id={json.dumps(widget_id)}] [data-automation-id="promptOption"]:visible'
             ).locator('xpath=self::*[not(ancestor::*[@data-automation-id="selectedItemList"])]')
         matches = options.filter(has_text=target)
+        if not await matches.count():
+            labels = await options.all_text_contents()
+            alternatives = [label for label in labels if option_key(label) == option_key(value)]
+            if len(alternatives) == 1:
+                matches = options.filter(has_text=re.compile("^" + re.escape(alternatives[0]) + "$"))
+
         if not await matches.count() and await locator.evaluate(
             "el => el.tagName === 'INPUT' && !el.readOnly"
         ):
             await locator.fill(value)
+            if (await locator.get_attribute("enterkeyhint") == "search"
+                    and await locator.get_attribute("data-automation-id") == "searchBox"):
+                await locator.press("Enter")
+                try:
+                    await matches.first.wait_for(state="visible", timeout=2_000)
+                except PlaywrightError:
+                    # Broaden the displayed choices, but commit only an exact match.
+                    words = value.split()
+                    if len(words) > 1:
+                        await locator.fill(" ".join(words[:-1]))
+                        await locator.press("Enter")
         await matches.first.wait_for(state="visible", timeout=3_000)
         if await matches.count() != 1:
             raise ValueError("Multiple matching options")
         await matches.click(timeout=4_000)
-        await matches.first.wait_for(state="hidden", timeout=2_000)
+        if intermediate:
+            await matches.first.wait_for(state="hidden", timeout=2_000)
 
     async def _select_custom_widget(self, locator: Any, frame: Frame, value: str) -> list[str]:
         # A Workday prompt can use an explicit parent > leaf path.
@@ -761,11 +828,13 @@ class BrowserController:
                     remove = container.locator('[data-automation-id="DELETE_charm"]')
                     if await remove.count() == 1:
                         await remove.click(timeout=4_000)
-        await locator.click(timeout=4_000)
-        for item in path:
-            await self._pick_menu_item(locator, frame, item)
+        if await locator.get_attribute("aria-expanded") != "true":
+            await locator.click(timeout=4_000)
+        for index, item in enumerate(path):
+            await self._pick_menu_item(locator, frame, item, intermediate=index + 1 < len(path))
+        await self._wait_for_settle()
         return await locator.evaluate("""el => {
-          const owner = el.closest('[data-automation-id*="formField"], [data-uxi-widget-type="multiselect"]') || el.parentElement;
+          const owner = el.closest('[data-automation-id="multiSelectContainer"], [data-automation-id*="formField"], [data-uxi-widget-type="multiselect"]') || el.parentElement;
           const chips = owner.querySelectorAll('[data-automation-id="selectedItem"], [data-automation-id="multiSelectSelectedItem"], [data-uxi-widget-type="multiselectitem"]');
           if (chips.length) return Array.from(chips, c => c.innerText.trim());
           if (el.getAttribute('aria-expanded') === 'true' || el.getAttribute('data-uxi-widget-type') === 'selectinput') return [];
@@ -809,6 +878,10 @@ class BrowserController:
                 value = path.name
                 if field_info.input_type == "file" and path.name in await locator.evaluate(FILE_NAMES_JS):
                     return ActionResult(value, value, True)
+                resume_parser = '[data-automation-id="resumeUpload"]'
+                parser_upload = await locator.evaluate(
+                    "(el, selector) => Boolean(el.closest(selector))", resume_parser
+                ) and await frame.locator(resume_parser).count() == 1
                 if await locator.evaluate("el => el.type === 'file'"):
                     await locator.set_input_files(str(path), timeout=5_000)
                     field = locator
@@ -819,6 +892,18 @@ class BrowserController:
                     await chooser.set_files(str(path))
                     field = chooser.element
                 await self._wait_for_settle()
+                if parser_upload:
+                    # The autofill step removes the input while parsing. Verify the
+                    # filename and success indicator together on the replacement row.
+                    row = frame.locator(resume_parser).locator('[data-automation-id="file-upload-item"]').filter(
+                        has=frame.locator('[data-automation-id="file-upload-item-name"]').filter(
+                            has_text=re.compile(r"^\s*" + re.escape(value) + r"\s*$")
+                        )
+                    )
+                    await row.locator('[data-automation-id="file-upload-successful"]').wait_for(
+                        state="attached", timeout=30_000
+                    )
+                    return ActionResult(value, value, True)
                 if field_info.input_type == "file":
                     field = await self._field_locator(field_info, frame)
                 if field_info.input_type == "file" and await field.evaluate(
@@ -842,7 +927,7 @@ class BrowserController:
                     matches = [
                         label
                         for label in labels
-                        if label.strip().casefold() == value.strip().casefold()
+                        if option_key(label) == option_key(value)
                     ]
                     if len(matches) != 1:
                         raise ValueError("No unique matching select option")
@@ -872,10 +957,10 @@ class BrowserController:
                 value = value.split(" > ")[-1]
             if action.action == ActionType.FILL and tag in {"input", "textarea"}:
                 verified = value in values
+            elif action.action == ActionType.SELECT:
+                verified = any(option_key(item) == option_key(value) for item in values)
             else:
-                verified = any(
-                    item.strip().casefold() == value.strip().casefold() for item in values
-                )
+                verified = value in values
             return ActionResult(
                 value, ", ".join(values), verified, "" if verified else "Value mismatch"
             )

@@ -78,6 +78,7 @@ class PersonalInfo(BaseModel):
     state: str = ""
     country: str = ""
     postal_code: str = ""
+    address_line_1: str = ""
 
 
 class LinksInfo(BaseModel):
@@ -116,9 +117,13 @@ class CandidateProfile(BaseModel):
     work_authorization: WorkAuthorization = Field(default_factory=WorkAuthorization)
     preferences: PreferencesInfo = Field(default_factory=PreferencesInfo)
     documents: DocumentsInfo = Field(default_factory=DocumentsInfo)
+    work_experience: list[dict[str, Any]] = Field(default_factory=list)
+    education: list[dict[str, Any]] = Field(default_factory=list)
+    skills: list[str] = Field(default_factory=list)
     summary: str = ""
     eeo: dict[str, str] = Field(default_factory=dict)
     custom_answers: dict[str, str] = Field(default_factory=dict)
+    site_answers: dict[str, dict[str, str]] = Field(default_factory=dict)
     extra: dict[str, Any] = Field(default_factory=dict)
 
     def resolve_resume_path(self, base_dir: Path | None = None) -> Path | None:
@@ -152,7 +157,7 @@ class CandidateProfile(BaseModel):
 
     def to_prompt_dict(self, base_dir: Path | None = None) -> dict[str, Any]:
         """Serialize profile and optional extracted resume text for LLM context."""
-        data = self.model_dump(exclude_none=True)
+        data = self.model_dump(mode="json", exclude_none=True)
         resume_text = self.extract_resume_text(base_dir=base_dir)
         if resume_text:
             data["resume_text"] = resume_text

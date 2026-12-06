@@ -336,3 +336,170 @@ async def test_file_input_reset_after_attachment_uses_scoped_filename(browser, t
                                           action=ActionType.UPLOAD_RESUME), resume_path=path)
     assert result.verified and result.observed == path.name
     assert (await browser.capture_snapshot()).elements[0].current_value == path.name
+
+
+async def test_repeated_experience_sections_reach_review(browser, tmp_path):
+    records = {"Work Experience": ["First Co", "Second Co"], "Education": ["University"]}
+    def decide(fields):
+        for section, values in records.items():
+            group = [field for field in fields if section in field["section"]]
+            rows = [field for field in group if field["tag"] == "input"]
+            for row, value in zip(rows, values):
+                if not row["current_value"]:
+                    return PagePlan(page_state="application_form", actions=[
+                        FieldAction(element_id=row["element_id"], action=ActionType.FILL, value=value)
+                    ])
+            if len(rows) < len(values):
+                add = next(field for field in group if field["text"] == "Add")
+                return PagePlan(page_state="application_form", actions=[
+                    FieldAction(element_id=add["element_id"], action=ActionType.CLICK)
+                ])
+        return submit_plan(fields)
+
+    html = """
+    <script>
+    function appendRow(button) {
+      const row = document.createElement('fieldset');
+      const index = button.parentElement.querySelectorAll('fieldset').length + 1;
+      row.innerHTML = '<legend>Entry '+index+'</legend><label>Name<input required></label>';
+      button.before(row);
+    }
+    </script>
+    <h1>My Experience</h1>
+    <section><h2>Work Experience</h2><button onclick="appendRow(this)">Add</button></section>
+    <section><h2>Education</h2><button onclick="appendRow(this)">Add</button></section>
+    <button>Submit Application</button>"""
+    result = await run_fixture(browser, make_runner(tmp_path, decide), html)
+    assert result.status == "dry_run_ready", result
+    assert await browser.page.locator("input").evaluate_all(
+        "fields => fields.map(field => field.value)"
+    ) == ["First Co", "Second Co", "University"]
+
+
+async def test_skills_picker_keeps_multiple_selected_skills_with_menu_open(browser):
+    await browser.page.set_content("""
+      <div data-automation-id="multiSelectContainer">
+        <span data-automation-id="selectedItem">SQL</span>
+        <input role="combobox" aria-label="Skills" aria-controls="skills" aria-expanded="true">
+        <div id="skills"><button role="option" onclick="
+          const chip = document.createElement('span');
+          chip.dataset.automationId='selectedItem';chip.textContent=this.textContent;
+          this.parentElement.before(chip)">Python</button></div>
+      </div>""")
+    field = (await browser.capture_snapshot()).elements[0]
+    result = await browser.execute_action(
+        FieldAction(element_id=field.element_id, action=ActionType.SELECT, value="Python")
+    )
+    assert result.verified
+    assert result.observed == (await browser.capture_snapshot()).elements[0].current_value
+    assert result.observed == "SQL, Python"
+
+
+async def test_upload_survives_anonymous_file_input_replacement(browser, tmp_path):
+    await browser.page.set_content("""
+      <fieldset><input type=file onchange="
+        this.nextElementSibling.textContent=this.files[0].name;
+        const replacement=document.createElement('input');
+        replacement.type='file';this.replaceWith(replacement)">
+      <span data-automation-id="fileName"></span></fieldset>""")
+    file = tmp_path / "resume.txt"
+    file.write_text("Example")
+    field = (await browser.capture_snapshot()).elements[0]
+    result = await browser.execute_action(
+        FieldAction(element_id=field.element_id, action=ActionType.UPLOAD_RESUME),
+        resume_path=file,
+    )
+    assert result.verified and result.observed == file.name
+
+
+async def test_workday_autofill_replaces_input_with_successful_attachment(browser, tmp_path):
+    await browser.page.set_content("""
+      <div data-automation-id="resumeUpload"><input type=file onchange="
+        const row=document.createElement('div');row.dataset.automationId='file-upload-item';
+        row.innerHTML='<span data-automation-id=file-upload-item-name></span><i data-automation-id=file-upload-successful></i>';
+        row.firstChild.textContent=this.files[0].name;this.replaceWith(row)"></div>""")
+    path = tmp_path / "resume.txt"
+    path.write_text("Example")
+    field = (await browser.capture_snapshot()).elements[0]
+    result = await browser.execute_action(
+        FieldAction(element_id=field.element_id, action=ActionType.UPLOAD_RESUME), resume_path=path
+    )
+    assert result.verified and not await browser.page.locator("input").count()
+
+
+async def test_workday_search_query_is_not_a_selected_answer(browser):
+    await browser.page.set_content("""
+        <input aria-label="Skills" data-uxi-widget-type="selectinput"
+               data-uxi-multiselect-id="skills" value="Pyt" aria-required="true">
+        <div data-uxi-multiselect-id="skills">
+          <div data-automation-id="promptOption">Python</div>
+        </div>""")
+    field = (await browser.capture_snapshot()).elements[0]
+    assert field.empty and not field.current_value
+    assert field.options == ["Python"]
+
+
+async def test_resume_source_path_does_not_replace_already_selected_leaf(browser, tmp_path):
+    from job_bot.forms import next_known_field
+    await browser.page.set_content("""
+      <div data-automation-id="multiSelectContainer">
+        <input data-uxi-widget-type="selectinput" aria-label="Source">
+        <span data-automation-id="selectedItem">Example Board</span>
+      </div>""")
+    runner = make_runner(tmp_path, submit_plan)
+    runner.profile.custom_answers["Source"] = "External > Example Board"
+    assert next_known_field(await browser.capture_snapshot(), runner.profile) is None
+
+
+async def test_dropdown_verifies_unique_accented_state_name(browser):
+    await browser.page.set_content("""
+      <button aria-label="State" aria-haspopup="listbox" aria-controls="opts">Select One</button>
+      <div id="opts"><div role="option" onclick="
+        document.querySelector('button').textContent=this.textContent;this.hidden=true
+      ">Telangāna</div></div>""")
+    field = (await browser.capture_snapshot()).elements[0]
+    result = await browser.execute_action(
+        FieldAction(element_id=field.element_id, action=ActionType.SELECT, value="Telangana")
+    )
+    assert result.verified and result.observed == "Telangāna"
+
+
+async def test_searchable_education_field_with_separate_skills_listbox(browser):
+    await browser.page.set_content("""
+      <div role="listbox">Selected skills</div>
+      <div data-automation-id="multiSelectContainer" data-uxi-multiselect-id="study">
+        <input aria-label="Field of Study" enterkeyhint="search" data-automation-id="searchBox"
+          data-uxi-multiselect-id="study" data-uxi-widget-type="selectinput"
+          onkeydown="if(event.key==='Enter') {event.preventDefault();choices.hidden=false}">
+        <div id="choices" role="listbox" hidden>
+          <button data-automation-id="promptOption" onclick="
+            chip.textContent=this.textContent;choices.hidden=true">Computer Science</button>
+        </div><span data-automation-id="selectedItem" id="chip"></span>
+      </div>""")
+    field = (await browser.capture_snapshot()).elements[0]
+    result = await browser.execute_action(
+        FieldAction(element_id=field.element_id, action=ActionType.SELECT, value="Computer Science")
+    )
+    assert result.verified and result.observed == "Computer Science"
+
+
+async def test_open_degree_menu_replans_with_employers_actual_labels(browser, tmp_path):
+    def decide(fields):
+        degree = next(f for f in fields if f["label"] == "Degree")
+        if degree["current_value"] == "BS":
+            return submit_plan(fields)
+        value = "BS" if "BS" in degree["options"] else "Bachelor of Science"
+        return PagePlan(page_state="application_form", actions=[
+            FieldAction(element_id=degree["element_id"], action=ActionType.SELECT, value=value)
+        ])
+
+    result = await run_fixture(browser, make_runner(tmp_path, decide), """
+      <button id="degree" aria-label="Degree" aria-haspopup="listbox" aria-controls="opts"
+        aria-expanded="false" onclick="opts.hidden=!opts.hidden;
+          this.setAttribute('aria-expanded', String(!opts.hidden))">Select One</button>
+      <div id="opts" role="listbox" hidden><button role="option" onclick="
+        degree.innerText=this.innerText;degree.setAttribute('aria-expanded','false');
+        opts.hidden=true">BS</button></div>
+      <button>Submit Application</button>""")
+    assert result.status == "dry_run_ready", result
+    assert await browser.page.locator("#degree").inner_text() == "BS"

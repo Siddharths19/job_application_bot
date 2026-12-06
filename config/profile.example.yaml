@@ -8,6 +8,7 @@ personal:
   email: "alex.rivera@example.com"
   phone: "+1-555-019-2834"
   location: "San Francisco, CA, USA"
+  address_line_1: ""
   city: "San Francisco"
   state: "CA"
   country: "United States"
@@ -37,6 +38,13 @@ documents:
   resume_path: "resumes/resume.pdf"
   cover_letter_path: ""
 
+# Optional structured records supplement the text extracted from the resume.
+# Each work record can include job_title, company, location, from, to, and description.
+# Each education record can include school, degree, field_of_study, from, and to.
+work_experience: []
+education: []
+skills: []
+
 summary: |
   Full-stack software engineer with 4+ years of experience building Python backends,
   TypeScript/React frontends, and LLM-powered automation workflows.
@@ -52,3 +60,6 @@ eeo:
 custom_answers:
   "How did you hear about this role?": "Company career page / Job board"
   "Why are you interested in this company?": "Use the job description and my background summary to write a concise, genuine 2-3 sentence answer."
+
+# Exact dropdown answers for a particular portal hostname, keyed by question.
+site_answers: {}

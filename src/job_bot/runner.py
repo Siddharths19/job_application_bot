@@ -336,6 +336,7 @@ class ApplicationRunner:
 
     async def apply_to_job(self, browser: BrowserProtocol, job: JobRow) -> JobRunResult:
         profile_data = self.profile.to_prompt_dict(base_dir=self.base_dir)
+        site_answers = profile_data.pop("site_answers", {})
         resume_path = self.profile.resolve_resume_path(base_dir=self.base_dir)
         cover_letter_path = self.profile.resolve_cover_letter_path(base_dir=self.base_dir)
         history: list[str] = []
@@ -381,6 +382,9 @@ class ApplicationRunner:
         step = 0
         field_actions = 0
         verified_fields: dict[tuple[str, ...], str] = {}
+        missing_control_retry = False
+        retried_workday_entry = False
+        retried_options: set[tuple[str, ...]] = set()
         previous_operation = None
         form_url = None
 
@@ -434,7 +438,12 @@ class ApplicationRunner:
                     "submission_unconfirmed", "Submit clicked without a receipt on the page"
                 )
 
-            known = next_known_field(snapshot, self.profile) if snapshot.url == form_url else None
+            answers = self.profile.custom_answers | site_answers.get(
+                urlparse(snapshot.url).hostname or "", {}
+            )
+            active_profile = self.profile.model_copy(update={"custom_answers": answers})
+            profile_data["custom_answers"] = answers
+            known = next_known_field(snapshot, active_profile) if snapshot.url == form_url else None
             if submitted:
                 plan = PagePlan(page_state="confirmation", summary="Visible application receipt")
             elif known:
@@ -527,7 +536,7 @@ class ApplicationRunner:
 
             action = None
             if plan.page_state == "application_form":
-                action = next_known_field(snapshot, self.profile)
+                action = next_known_field(snapshot, active_profile)
             if action is None and plan.actions:
                 action = plan.actions[0]
             target_id = (
@@ -543,6 +552,28 @@ class ApplicationRunner:
                     return outcome("needs_review", "Click has no target")
                 action = None
 
+            if action and action.action == ActionType.WAIT:
+                if (
+                    not retried_workday_entry
+                    and not field_actions
+                    and is_workday_url(snapshot.url)
+                    and urlparse(snapshot.url).path.rstrip("/").endswith("/apply")
+                    and snapshot.elements
+                    and all(
+                        e.tag in {"button", "a"} and e.text in {"Sign In", "English", "Search for Jobs"}
+                        for e in snapshot.elements
+                    )
+                ):
+                    # A cross-site handoff can render only Workday's header and footer.
+                    retried_workday_entry = True
+                    try:
+                        await browser.navigate(snapshot.url)
+                    except (PlaywrightError, OSError) as exc:
+                        return outcome("needs_review", f"Could not reopen Workday application: {exc}")
+                # Rendering can take multiple snapshots. The overall step limit still applies.
+                await asyncio.sleep(1)
+                continue
+
             if action or target_id is not None:
                 operation = (
                     snapshot.model_dump_json(),
@@ -555,7 +586,7 @@ class ApplicationRunner:
                 previous_operation = operation
 
             if action:
-                if action.action in {ActionType.DONE, ActionType.WAIT}:
+                if action.action == ActionType.DONE:
                     await asyncio.sleep(1)
                     continue
                 field = next(
@@ -563,7 +594,7 @@ class ApplicationRunner:
                 )
                 if field is None:
                     return outcome("needs_review", "Field is absent from the current snapshot")
-                conflict = answer_conflict(field, action, self.profile, snapshot)
+                conflict = answer_conflict(field, action, active_profile, snapshot)
                 if conflict:
                     return outcome("needs_review", conflict)
                 result = await browser.execute_action(
@@ -571,6 +602,18 @@ class ApplicationRunner:
                 )
                 target = _describe_element(snapshot, action.element_id)
                 if not result.verified:
+                    key = field_identity(field)
+                    if (action.action == ActionType.SELECT or field.widget_type == "selectinput") and key not in retried_options:
+                        refreshed = await browser.capture_snapshot()
+                        same_field = next(
+                            (f for f in refreshed.elements if field_identity(f) == key), None
+                        )
+                        if same_field and same_field.options and same_field.options != field.options:
+                            retried_options.add(key)
+                            history.append(
+                                f"{target}: {action.value!r} was not committed. Inspect the newly visible options."
+                            )
+                            continue
                     detail = result.reason
                     if result.reason == "Value mismatch":
                         detail = f"expected {result.intended!r}, observed {result.observed!r}"
@@ -590,7 +633,13 @@ class ApplicationRunner:
             if target_id is not None:
                 target = next((e for e in snapshot.elements if e.element_id == target_id), None)
                 if target is None:
+                    if not missing_control_retry:
+                        missing_control_retry = True
+                        history.append("Navigation target absent. Reinspect the current step and its IDs.")
+                        await asyncio.sleep(1)
+                        continue
                     return outcome("needs_review", "Navigation control is absent from the snapshot")
+                missing_control_retry = False
                 label = target.text or target.label
                 final_control = re.search(
                     r"\bsubmit\b|send application|finish application", label, re.IGNORECASE
@@ -675,7 +724,8 @@ class ApplicationRunner:
                 try:
                     await browser.click_element_by_id(plan.next_element_id)
                     form_url = None
-                    verified_fields.clear()
+                    if not field_navigation:
+                        verified_fields.clear()
                     history.append(f"clicked next [{plan.next_element_id}]")
                 except Exception as exc:
                     msg = f"click next [{plan.next_element_id}] failed: {exc}"

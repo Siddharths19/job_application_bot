@@ -1,0 +1,13 @@
+
+
+
+1. if submit or apply button opens up gmail then what to do ( maybe add gmail tool to mail them )
+
+2. if you navigate to the job listing and if its closed then what to do 
+
+3. resume upload not working correctly ( maybe wait for sometime after uploading the resume )
+
+4. some applications ask for drive link :  Upload your CV*
+    Upload your CV on drive and attached a drive link here
+    ``` https://drive.google.com/file/d/1OjK9r4uyN2rHPpLD4IIyH7a_5DeiKxom/view?usp=sharing ```
+

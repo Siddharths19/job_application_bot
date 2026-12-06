@@ -2,7 +2,7 @@
 
 import re
 
-from job_bot.browser import DOMElement, PageSnapshot
+from job_bot.browser import DOMElement, PageSnapshot, option_key
 from job_bot.config import CandidateProfile
 from job_bot.llm import ActionType, FieldAction
 
@@ -20,6 +20,8 @@ _CONTACT_FIELDS = {
     "country-name": "country",
     "state": "state",
     "city": "city",
+    "address line 1": "address_line_1",
+    "address-line1": "address_line_1",
     "postal code": "postal_code",
     "postal-code": "postal_code",
     "phone number": "phone",
@@ -55,6 +57,11 @@ def confirmed(snapshot: PageSnapshot) -> bool:
 
 def known_answer(field: DOMElement, profile: CandidateProfile, snapshot: PageSnapshot) -> str:
     label = field.label.strip(" *:").casefold()
+    if field.widget_type in {"selectinput", "listbox"} or field.tag == "select":
+        questions = {label, field.section.rsplit(" / ", 1)[-1].strip(" *:").casefold()}
+        for question, answer in profile.custom_answers.items():
+            if question.strip(" *:").casefold() in questions:
+                return answer
     if re.search(
         r"employ|experience|reference|education|emergency|school|manager|supervisor",
         field.section + " " + field.label,
@@ -80,10 +87,10 @@ def next_known_field(snapshot: PageSnapshot, profile: CandidateProfile) -> Field
     for field in snapshot.elements:
         if (
             field.tag not in {"input", "select", "textarea"} and not field.widget_type
-        ) or field.input_type in {"radio", "checkbox", "file", "password", "submit", "button"}:
+        ) or field.input_type in {"radio", "checkbox", "file", "password", "submit"}:
             continue
         answer = known_answer(field, profile, snapshot)
-        if answer and field.current_value.strip() != answer.strip():
+        if answer and option_key(field.current_value) != option_key(answer.split(" > ")[-1]):
             return FieldAction(
                 element_id=field.element_id,
                 value=answer,
@@ -127,6 +134,11 @@ def answer_conflict(field: DOMElement, action: FieldAction, profile: CandidatePr
         and action.value.strip().casefold() != factual.strip().casefold()
     ):
         return f"{field.label}: proposed answer conflicts with candidate profile"
+    address_line = _CONTACT_FIELDS.get(field.label.strip(" *:").casefold()) == "address_line_1"
+    if (address_line or field.autocomplete == "address-line1") and not factual:
+        city_or_state = {profile.personal.city.casefold(), profile.personal.state.casefold()}
+        if action.action == ActionType.FILL and action.value.strip().casefold() in city_or_state:
+            return f"{field.label}: candidate street address required"
     question, _, option = field.label.partition(" -> ")
     if re.search(
         r"previously (?:been )?employed|previously worked|former employee|"
