@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 SHEET_ID_PATTERN = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
-DONE_STATUSES = {"applied", "submitted", "skipped", "done"}
+DONE_STATUSES = {"applied", "submitted", "skipped", "done", "submission_unconfirmed"}
 
 
 class JobRow(BaseModel):

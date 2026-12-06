@@ -9,11 +9,20 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlparse
 
+from playwright.async_api import Error as PlaywrightError
 from pydantic import BaseModel
 from rich.console import Console
 
-from job_bot.browser import BrowserController, PageSnapshot
+from job_bot.browser import ActionResult, BrowserController, PageSnapshot
 from job_bot.config import AppSettings, CandidateProfile, SubmitMode
+from job_bot.forms import (
+    answer_conflict,
+    changed_answer,
+    confirmed,
+    field_identity,
+    navigation_blocker,
+    next_known_field,
+)
 from job_bot.llm import ActionType, FieldAction, PagePlan
 from job_bot.sheets import GoogleSheetClient, JobRow, LocalStateStore
 from job_bot.workday import WorkdayAccountStore, extract_workday_tenant_key, is_workday_url
@@ -45,7 +54,7 @@ class BrowserProtocol(Protocol):
         action: FieldAction,
         resume_path: Path | None = None,
         cover_letter_path: Path | None = None,
-    ) -> str: ...
+    ) -> ActionResult: ...
     async def click_element_by_id(self, element_id: int) -> None: ...
     async def highlight_element(self, element_id: int) -> None: ...
     async def save_screenshot(self, path: Path) -> None: ...
@@ -175,6 +184,8 @@ class ApplicationRunner:
 
         if browser is not None:
             for job in pending:
+                if self.state_store.is_done(job.url):
+                    continue
                 result = await self._process_single_job(browser, job)
                 results.append(result)
             return results
@@ -184,6 +195,8 @@ class ApplicationRunner:
             slow_mo_ms=self.settings.slow_mo_ms,
         ) as managed_browser:
             for job in pending:
+                if self.state_store.is_done(job.url):
+                    continue
                 result = await self._process_single_job(managed_browser, job)
                 results.append(result)
             if keep_open and not self.settings.headless:
@@ -365,10 +378,36 @@ class ApplicationRunner:
                 steps_taken=0,
             )
 
-        for step in range(1, self.settings.max_steps_per_job + 1):
-            snapshot = await browser.capture_snapshot()
+        step = 0
+        field_actions = 0
+        verified_fields: dict[tuple[str, ...], str] = {}
+        previous_operation = None
+        form_url = None
+
+        def outcome(status: str, note: str) -> JobRunResult:
+            return JobRunResult(
+                row_number=job.row_number,
+                url=job.url,
+                status=status,
+                note=note,
+                final_url=last_url,
+                steps_taken=step,
+            )
+
+        while step < self.settings.max_steps_per_job or submitted:
+            step += 1
+            try:
+                snapshot = await browser.capture_snapshot()
+            except (PlaywrightError, OSError, ValueError) as exc:
+                status = "submission_unconfirmed" if submitted else "needs_review"
+                return outcome(status, f"Could not inspect the active form: {exc}")
             last_url = snapshot.url
 
+            if snapshot.title.strip().casefold() in {"access denied", "403 forbidden"}:
+                status = "submission_unconfirmed" if submitted else "needs_human"
+                return outcome(status, "Portal denied access to this browser session")
+            if snapshot.has_captcha and submitted:
+                return outcome("submission_unconfirmed", "Verification challenge after submit")
             if snapshot.has_captcha:
                 console.print(f"\n  [bold cyan]Step {step}[/bold cyan] | [dim]{snapshot.url}[/dim]")
                 decision = self._handle_human_checkpoint(
@@ -383,19 +422,42 @@ class ApplicationRunner:
                         final_url=last_url,
                         steps_taken=step,
                     )
-                snapshot = await browser.capture_snapshot()
+                continue
 
-            plan = self.planner.plan_page(profile_data, snapshot.to_llm_dict(), history)
+            if submitted and not confirmed(snapshot):
+                # Some portals acknowledge the submission asynchronously without a URL change.
+                if not stalled_retries:
+                    stalled_retries += 1
+                    await asyncio.sleep(1)
+                    continue
+                return outcome(
+                    "submission_unconfirmed", "Submit clicked without a receipt on the page"
+                )
+
+            known = next_known_field(snapshot, self.profile) if snapshot.url == form_url else None
+            if submitted:
+                plan = PagePlan(page_state="confirmation", summary="Visible application receipt")
+            elif known:
+                plan = PagePlan(page_state="application_form", actions=[known])
+            else:
+                plan = self.planner.plan_page(profile_data, snapshot.to_llm_dict(), history)
+            form_url = snapshot.url if plan.page_state == "application_form" else None
             _log_step_plan(step, snapshot, plan)
             history.append(f"step {step} ({plan.page_state}): {plan.summary}")
 
-            if plan.page_state == "confirmation":
+            if confirmed(snapshot) and (
+                submitted
+                or plan.page_state == "confirmation"
+                or "already applied" in plan.summary.lower()
+            ):
                 screenshot_path = (
                     self.settings.screenshots_dir
                     / f"row_{job.row_number}_{_slugify(job.company or 'job')}_confirmed.png"
                 )
                 await browser.save_screenshot(screenshot_path)
-                console.print(f"    [green]Saved confirmation screenshot:[/green] {screenshot_path}")
+                console.print(
+                    f"    [green]Saved confirmation screenshot:[/green] {screenshot_path}"
+                )
                 return JobRunResult(
                     row_number=job.row_number,
                     url=job.url,
@@ -403,6 +465,12 @@ class ApplicationRunner:
                     note=plan.summary or "Application confirmation detected",
                     final_url=last_url,
                     steps_taken=step,
+                )
+
+            if plan.page_state == "confirmation":
+                return outcome(
+                    "needs_review",
+                    "Planner reported completion without a visible application receipt",
                 )
 
             if plan.page_state in {"login_required", "captcha_or_verification"} or any(
@@ -438,7 +506,11 @@ class ApplicationRunner:
                         )
 
                 reason = next(
-                    (a.reason or a.value for a in plan.actions if a.action == ActionType.NEEDS_HUMAN),
+                    (
+                        a.reason or a.value
+                        for a in plan.actions
+                        if a.action == ActionType.NEEDS_HUMAN
+                    ),
                     plan.summary or f"Manual step required ({plan.page_state})",
                 )
                 decision = self._handle_human_checkpoint(reason)
@@ -453,21 +525,103 @@ class ApplicationRunner:
                     )
                 continue
 
-            made_progress = False
-            for action in plan.actions:
-                try:
-                    log_msg = await browser.execute_action(
-                        action,
-                        resume_path=resume_path,
-                        cover_letter_path=cover_letter_path,
-                    )
-                except Exception as exc:
-                    log_msg = f"action failed ({action.action} [{action.element_id}]): {exc}"
-                    console.print(f"    [yellow]• {log_msg}[/yellow]")
-                else:
-                    console.print(f"    • {log_msg}")
-                    made_progress = True
-                history.append(log_msg)
+            action = None
+            if plan.page_state == "application_form":
+                action = next_known_field(snapshot, self.profile)
+            if action is None and plan.actions:
+                action = plan.actions[0]
+            target_id = (
+                plan.submit_element_id
+                if plan.submit_element_id is not None
+                else plan.next_element_id
+            )
+            if action and action.action == ActionType.CLICK:
+                if target_id is not None and target_id != action.element_id:
+                    return outcome("needs_review", "Ambiguous click and navigation targets")
+                target_id = action.element_id
+                if target_id is None:
+                    return outcome("needs_review", "Click has no target")
+                action = None
+
+            if action or target_id is not None:
+                operation = (
+                    snapshot.model_dump_json(),
+                    action.action if action else "navigate",
+                    action.element_id if action else target_id,
+                    action.value if action else "",
+                )
+                if operation == previous_operation:
+                    return outcome("needs_review", "Repeated operation with no visible change")
+                previous_operation = operation
+
+            if action:
+                if action.action in {ActionType.DONE, ActionType.WAIT}:
+                    await asyncio.sleep(1)
+                    continue
+                field = next(
+                    (f for f in snapshot.elements if f.element_id == action.element_id), None
+                )
+                if field is None:
+                    return outcome("needs_review", "Field is absent from the current snapshot")
+                conflict = answer_conflict(field, action, self.profile, snapshot)
+                if conflict:
+                    return outcome("needs_review", conflict)
+                result = await browser.execute_action(
+                    action, resume_path=resume_path, cover_letter_path=cover_letter_path
+                )
+                target = _describe_element(snapshot, action.element_id)
+                if not result.verified:
+                    detail = result.reason
+                    if result.reason == "Value mismatch":
+                        detail = f"expected {result.intended!r}, observed {result.observed!r}"
+                    return outcome("needs_review", f"{target}: {detail}")
+                # Upload-launch buttons do not display filenames. The file chooser
+                # verifies their backing input directly.
+                if field.tag != "button" or action.action == ActionType.SELECT:
+                    verified_fields[field_identity(field)] = result.observed
+                history.append(f"Verified {target}")
+                field_actions += 1
+                if field_actions >= 200:
+                    return outcome("needs_review", "Field interaction limit reached")
+                # Verified edits have their own budget. Reinspect before using any further IDs.
+                step -= 1
+                continue
+
+            if target_id is not None:
+                target = next((e for e in snapshot.elements if e.element_id == target_id), None)
+                if target is None:
+                    return outcome("needs_review", "Navigation control is absent from the snapshot")
+                label = target.text or target.label
+                final_control = re.search(
+                    r"\bsubmit\b|send application|finish application", label, re.IGNORECASE
+                )
+                if final_control:
+                    plan.submit_element_id = target_id
+                if plan.submit_element_id is None and plan.next_element_id is None:
+                    if re.match(
+                        r"^(add|edit|open|autofill|apply manually|continue|next)\b",
+                        label,
+                        re.IGNORECASE,
+                    ):
+                        plan.next_element_id = target_id
+                    else:
+                        return outcome("needs_review", f"Unclassified browser click: {label}")
+                field_navigation = re.match(r"^(add|edit|open)\b", label, re.IGNORECASE)
+                if plan.page_state == "application_form" and not (
+                    plan.submit_element_id or field_navigation
+                ):
+                    if not re.search(
+                        r"\b(next|continue|review|back|previous|save and continue)\b",
+                        label,
+                        re.IGNORECASE,
+                    ):
+                        return outcome("needs_review", f"Unknown form navigation control: {label}")
+                if (
+                    plan.page_state == "application_form" and not field_navigation
+                ) or plan.submit_element_id is not None:
+                    blocker = navigation_blocker(snapshot) or changed_answer(snapshot, verified_fields)
+                    if blocker:
+                        return outcome("needs_review", blocker)
 
             if plan.submit_element_id is not None:
                 await browser.highlight_element(plan.submit_element_id)
@@ -489,9 +643,13 @@ class ApplicationRunner:
                     )
 
                 if self.settings.submit_mode == SubmitMode.CONFIRM:
-                    answer = self.prompt_fn(
-                        f"  [Confirm] Submit application for row {job.row_number} ({last_url})? [y/N]: "
-                    ).strip().lower()
+                    answer = (
+                        self.prompt_fn(
+                            f"  [Confirm] Submit application for row {job.row_number} ({last_url})? [y/N]: "
+                        )
+                        .strip()
+                        .lower()
+                    )
                     if answer not in {"y", "yes"}:
                         return JobRunResult(
                             row_number=job.row_number,
@@ -505,64 +663,36 @@ class ApplicationRunner:
                 try:
                     await browser.click_element_by_id(plan.submit_element_id)
                     submitted = True
+                    stalled_retries = 0
                     history.append(f"clicked submit [{plan.submit_element_id}]")
                 except Exception as exc:
                     msg = f"click submit [{plan.submit_element_id}] failed: {exc}"
                     console.print(f"    [yellow]• {msg}[/yellow]")
-                    history.append(msg)
+                    return outcome("submission_unconfirmed", msg)
                 continue
 
             if plan.next_element_id is not None:
                 try:
                     await browser.click_element_by_id(plan.next_element_id)
+                    form_url = None
+                    verified_fields.clear()
                     history.append(f"clicked next [{plan.next_element_id}]")
-                    made_progress = True
                 except Exception as exc:
                     msg = f"click next [{plan.next_element_id}] failed: {exc}"
                     console.print(f"    [yellow]• {msg}[/yellow]")
                     history.append(msg)
                 continue
 
-            if submitted:
-                return JobRunResult(
-                    row_number=job.row_number,
-                    url=job.url,
-                    status="applied",
-                    note="Submit clicked; no further actions",
-                    final_url=last_url,
-                    steps_taken=step,
-                )
-
-            if not made_progress:
-                if "already applied" in (plan.summary or "").lower():
-                    return JobRunResult(
-                        row_number=job.row_number,
-                        url=job.url,
-                        status="applied",
-                        note=plan.summary,
-                        final_url=last_url,
-                        steps_taken=step,
-                    )
-                if stalled_retries < 1:
-                    stalled_retries += 1
-                    console.print(
-                        "    [dim]No actionable elements yet; waiting briefly and re-snapshotting...[/dim]"
-                    )
-                    await asyncio.sleep(2.0)
-                    continue
-                return JobRunResult(
-                    row_number=job.row_number,
-                    url=job.url,
-                    status="needs_review",
-                    note=plan.summary or "Bot could not determine next action on this page",
-                    final_url=last_url,
-                    steps_taken=step,
-                )
+            if stalled_retries < 1:
+                stalled_retries += 1
+                await asyncio.sleep(1)
+                continue
+            return outcome("needs_review", plan.summary or "No actionable control found")
 
         return JobRunResult(
             row_number=job.row_number,
             url=job.url,
-            status="applied" if submitted else "incomplete",
+            status="submission_unconfirmed" if submitted else "incomplete",
             note=(
                 "Submit clicked; reached max steps before confirmation"
                 if submitted

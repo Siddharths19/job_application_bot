@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from job_bot.browser import DOMElement, PageSnapshot
+from job_bot.browser import ActionResult, DOMElement, PageSnapshot
 from job_bot.config import AppSettings, CandidateProfile, SubmitMode
 from job_bot.llm import ActionType, FieldAction, PagePlan
 from job_bot.runner import ApplicationRunner, is_naukri_url
@@ -68,9 +68,9 @@ class FakeBrowser:
         action: FieldAction,
         resume_path: Path | None = None,
         cover_letter_path: Path | None = None,
-    ) -> str:
+    ) -> ActionResult:
         self.executed.append(action)
-        return f"{action.action}:{action.element_id}"
+        return ActionResult(action.value, action.value, True)
 
     async def click_element_by_id(self, element_id: int) -> None:
         self.clicked.append(element_id)
@@ -126,6 +126,10 @@ async def test_runner_auto_submits_multi_step_and_skips_completed(tmp_path: Path
                 ],
             ),
             PageSnapshot(
+                url="https://jobs.example.com/1/apply", title="Apply", body_text="Application Form",
+                elements=[DOMElement(element_id=3, tag="button", text="Submit Application")],
+            ),
+            PageSnapshot(
                 url="https://jobs.example.com/1/thanks",
                 title="Thank you",
                 body_text="Application received!",
@@ -142,6 +146,7 @@ async def test_runner_auto_submits_multi_step_and_skips_completed(tmp_path: Path
                 actions=[FieldAction(element_id=2, action=ActionType.FILL, value="a@b.com")],
                 submit_element_id=3,
             ),
+            PagePlan(page_state="application_form", submit_element_id=3),
             PagePlan(page_state="confirmation", summary="Thank you page"),
         ]
     )
@@ -189,7 +194,6 @@ async def test_runner_dry_run_stops_before_submit(tmp_path: Path) -> None:
             PagePlan(
                 page_state="application_form",
                 summary="Ready to submit",
-                actions=[FieldAction(element_id=1, action=ActionType.FILL, value="Alex")],
                 submit_element_id=5,
             )
         ]
@@ -405,7 +409,7 @@ async def test_runner_workday_creates_then_reuses_saved_account(tmp_path: Path) 
     browser1 = FakeBrowser(
         [
             PageSnapshot(url=wd_url, title="Sign In", body_text="Sign In", elements=[]),
-            PageSnapshot(url=wd_url, title="Done", body_text="Thank you", elements=[]),
+            PageSnapshot(url=wd_url, title="Done", body_text="Thank you for applying", elements=[]),
         ],
         workday_auth_result="created",
     )
@@ -433,7 +437,7 @@ async def test_runner_workday_creates_then_reuses_saved_account(tmp_path: Path) 
     browser2 = FakeBrowser(
         [
             PageSnapshot(url=wd_url, title="Sign In", body_text="Sign In", elements=[]),
-            PageSnapshot(url=wd_url, title="Done", body_text="Thank you", elements=[]),
+            PageSnapshot(url=wd_url, title="Done", body_text="Thank you for applying", elements=[]),
         ],
         workday_auth_result="signed_in",
     )

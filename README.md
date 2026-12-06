@@ -91,3 +91,17 @@ uv run job-bot run --mode auto
 ```
 
 > **Note on logins & CAPTCHAs:** When a job portal requires login/2FA or presents a CAPTCHA / human-verification challenge, the bot will pause and ask you to complete it manually in the open browser window (or skip the job).
+
+## Form verification and tests
+
+The runner inspects the active form after each field edit. It uses the candidate profile for recognized contact and address fields, and the configured planner for other questions. A missing upload, ambiguous choice, mismatched value, or invalid required field produces `needs_review` with the affected field when available. For a Workday hierarchical prompt, an explicit path such as `Job Board > Indeed` selects the named parent and leaf.
+
+After a submit click, the runner looks for a visible receipt. A `submission_unconfirmed` row is held out of subsequent sheet runs. Check the employer portal before clearing that status in the sheet and the local state store. Direct URL runs bypass sheet and local application history.
+
+To run the offline regression suite after installing dependencies and Chromium:
+
+~~~powershell
+uv run pytest -q
+~~~
+
+The browser tests use real Chromium, synthetic profiles, and locally fulfilled pages. They exercise dependent dropdowns, iframe menus, Workday-style dialogs and hierarchical prompts, uploads, and submission gates.

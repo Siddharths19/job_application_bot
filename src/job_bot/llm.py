@@ -72,6 +72,8 @@ Rules:
 - If the page is an application form:
   - Fill all visible, unfilled fields that match candidate info (`action="fill"` for text/email/phone/url/number/textarea, `action="select"` for `<select>` or dropdowns using the closest matching option text, `action="check"` for radio/checkbox selections, `action="upload_resume"` for resume `<input type="file">`, `action="upload_cover_letter"` for cover letter `<input type="file">`).
   - Skip fields that already contain the right value.
+  - For screening questions, including prior employment, government affiliation, and work authorization, require explicit matching evidence in the profile. If the answer is unknown, leave optional questions blank and use needs_human for required questions.
+  - Plan only the next field interaction. Use exact option labels. Use next_element_id for navigation and submit_element_id for final submission. Never use click to submit a form.
   - For open-ended questions (e.g., "Why do you want to work here?"), write a concise, truthful 2-4 sentence response grounded in the candidate's summary/resume and the job posting text.
   - If there are no form fields or Next/Continue/Submit buttons visible yet (the form is still loading), return `actions=[{"action": "wait", "reason": "Waiting for form fields to finish rendering"}]` and leave `next_element_id` null.
   - If there is a multi-step "Next" / "Continue" / "Save & Continue" button, set `next_element_id` to its `element_id` and leave `submit_element_id` null.

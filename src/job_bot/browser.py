@@ -3,13 +3,41 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from playwright.async_api import Browser, BrowserContext, Frame, Page, Playwright, async_playwright
+from playwright.async_api import Error as PlaywrightError
 from pydantic import BaseModel, Field
 
 from job_bot.llm import ActionType, FieldAction
+
+# Some upload components clear the native input as soon as they attach the file.
+# Prefer the associated attachment list when present and exclude neighboring fields.
+FILE_NAMES_JS = r"""el => {
+  const native = Array.from(el.files || [], f => f.name);
+  const attachments = el.closest('[data-automation-id="attachments-FileUpload"]');
+  if (attachments) {
+    return Array.from(attachments.querySelectorAll('[data-automation-id="file-upload-item"]'))
+      .filter(row => row.querySelector('[data-automation-id="file-upload-successful"]'))
+      .map(row => row.querySelector('[data-automation-id="file-upload-item-name"]')?.textContent.trim()).filter(Boolean);
+  }
+  let node = el.parentElement;
+  while (node && !node.matches('body, form, main, [role="main"]')) {
+    if (node.querySelectorAll('input[type="file"]').length > 1) break;
+    const names = Array.from(node.querySelectorAll(
+      '[data-automation-id*="fileName" i], [data-automation-id*="file-name" i], [data-automation-id*="attachmentName" i], a[download]'
+    )).filter(item => item.getClientRects().length).map(item =>
+      (item.getAttribute('download') || item.innerText || '').trim()).filter(Boolean);
+    if (names.length) return names;
+    if (node.matches('fieldset, section, [data-automation-id^="formField"]')) break;
+    node = node.parentElement;
+  }
+  return native;
+}"""
 
 EXTRACT_INTERACTIVE_JS = """
 (startId) => {
@@ -19,14 +47,58 @@ EXTRACT_INTERACTIVE_JS = """
     const inputType = (el.getAttribute && el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && inputType === 'file') return true;
     const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) {
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    if (tag === 'input' && (inputType === 'radio' || inputType === 'checkbox')) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) return true;
+      const lbl = el.closest('label') || (el.id ? document.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null) || el.parentElement;
+      if (lbl) {
+        const lRect = lbl.getBoundingClientRect();
+        return lRect.width > 0 && lRect.height > 0;
+      }
+      return false;
+    }
+    if (parseFloat(style.opacity) === 0) {
       return false;
     }
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
 
+  const labelText = (label) => {
+    const copy = label.cloneNode(true);
+    copy.querySelectorAll('select, textarea, input, button, [role="listbox"]').forEach(node => node.remove());
+    return copy.textContent.trim();
+  };
+
+  const getOptionText = (el) => {
+    if (el.id) {
+      const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+      if (lbl && labelText(lbl)) return labelText(lbl);
+    }
+    const parentLabel = el.closest('label');
+    if (parentLabel && labelText(parentLabel)) return labelText(parentLabel);
+    return (el.getAttribute('aria-label') || el.getAttribute('value') || '').trim();
+  };
+
   const getLabel = (el) => {
+    const tag = el.tagName ? el.tagName.toLowerCase() : '';
+    const inputType = (el.getAttribute && el.getAttribute('type') || '').toLowerCase();
+    const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+    if (inputType === 'radio' || inputType === 'checkbox' || role === 'radio' || role === 'checkbox') {
+      const optText = getOptionText(el);
+      const group = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-automation-id*="formField"]');
+      if (group) {
+        const heading = group.querySelector('legend, [data-automation-id="fieldLabel"], label, .label, [class*="label"]');
+        const qText = heading ? heading.innerText.replace(/\\s+/g, ' ').trim() : '';
+        if (qText && optText && qText.toLowerCase() !== optText.toLowerCase()) {
+          return `${qText} -> ${optText}`;
+        }
+      }
+      if (optText) return optText;
+    }
     if (el.getAttribute('aria-label')) return el.getAttribute('aria-label').trim();
     const labelledBy = el.getAttribute('aria-labelledby');
     if (labelledBy) {
@@ -35,10 +107,10 @@ EXTRACT_INTERACTIVE_JS = """
     }
     if (el.id) {
       const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+      if (lbl && labelText(lbl)) return labelText(lbl);
     }
     const parentLabel = el.closest('label');
-    if (parentLabel && parentLabel.innerText.trim()) return parentLabel.innerText.trim();
+    if (parentLabel && labelText(parentLabel)) return labelText(parentLabel);
     const container = el.closest('.field, .form-group, .form-field, [class*="field"], [class*="question"], fieldset');
     if (container) {
       const heading = container.querySelector('label, legend, .label, [class*="label"]');
@@ -53,6 +125,7 @@ EXTRACT_INTERACTIVE_JS = """
     'select',
     'button',
     'a[href]',
+    '[contenteditable="true"]',
     '[role="button"]',
     '[role="combobox"]',
     '[role="checkbox"]',
@@ -63,7 +136,7 @@ EXTRACT_INTERACTIVE_JS = """
     prev.removeAttribute('data-job-bot-id');
   }
 
-  const modals = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).filter(isVisible);
+  const modals = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"], [data-automation-id="wd-popup-glass"]')).filter(isVisible);
   const root = modals.length > 0 ? modals[modals.length - 1] : document;
 
   const elements = [];
@@ -77,6 +150,11 @@ EXTRACT_INTERACTIVE_JS = """
     const inputType = (el.getAttribute('type') || '').toLowerCase();
     const text = (el.innerText || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
 
+    // Skip Workday top error-banner jump links so the LLM doesn't mistake them for form fields
+    if (tag === 'button' && (/^error\\s*[-–:]/i.test(text) || el.closest('[data-automation-id*="errorBanner"], [data-automation-id*="errorList"]'))) {
+      continue;
+    }
+
     // Skip generic nav links unless they look like action/apply/auth links or have role="button"
     if (tag === 'a' && role !== 'button') {
       const lower = text.toLowerCase();
@@ -89,7 +167,28 @@ EXTRACT_INTERACTIVE_JS = """
 
     let options = [];
     if (tag === 'select') {
-      options = Array.from(el.options).slice(0, 40).map(o => o.text.trim()).filter(Boolean);
+      options = Array.from(el.options).map(o => o.text.trim()).filter(Boolean);
+    }
+
+    let currentValue = '';
+    if (tag === 'select') {
+      currentValue = el.options[el.selectedIndex]?.text || '';
+    } else if (tag === 'button' && el.getAttribute('aria-haspopup')) {
+      const btnText = text.trim();
+      currentValue = /^select\\s*one$/i.test(btnText) ? '' : btnText;
+    } else if (inputType === 'file') {
+      currentValue = (__FILE_NAMES__)(el).join(', ');
+    } else {
+      currentValue = el.isContentEditable ? el.innerText : (el.value || '');
+      if (!currentValue && el.getAttribute('data-uxi-widget-type') === 'selectinput') {
+        const container = el.closest('[data-uxi-widget-type="multiselect"], [class*="multiSelect"], .css-14lkp70, [data-automation-id*="formField"]') || el.parentElement;
+        if (container) {
+          const pills = Array.from(container.querySelectorAll('[data-automation-id="selectedItem"], [data-automation-id="multiSelectSelectedItem"], [data-uxi-widget-type="multiselectitem"]'))
+            .map(p => (p.innerText || '').trim())
+            .filter(Boolean);
+          if (pills.length > 0) currentValue = pills.join(', ');
+        }
+      }
     }
 
     elements.push({
@@ -98,27 +197,33 @@ EXTRACT_INTERACTIVE_JS = """
       input_type: inputType,
       role: el.getAttribute('role') || '',
       label: getLabel(el).slice(0, 180),
+      html_id: el.id || '',
       name: (el.getAttribute('name') || '').slice(0, 80),
       required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
-      current_value: (tag === 'select'
-        ? (el.options[el.selectedIndex]?.text || '')
-        : (inputType === 'file' ? '' : (el.value || ''))).slice(0, 120),
-      checked: (inputType === 'checkbox' || inputType === 'radio') ? Boolean(el.checked) : null,
+      current_value: inputType === 'password' ? '' : currentValue,
+      section: el.closest('fieldset, section, [role="group"]')?.querySelector('legend, h1, h2, h3')?.innerText || '',
+      widget_type: el.getAttribute('data-uxi-widget-type') || el.getAttribute('aria-haspopup') || '',
+      autocomplete: el.getAttribute('autocomplete') || '',
+      invalid: el.getAttribute('aria-invalid') === 'true' || el.validity?.valid === false,
+      validation_message: el.validationMessage || document.getElementById(el.getAttribute('aria-errormessage'))?.innerText || '',
+      empty: tag === 'select' ? !el.value : !currentValue,
+      checked: ['checkbox', 'radio'].includes(inputType) ? Boolean(el.checked)
+        : ['checkbox', 'radio'].includes(role) ? el.getAttribute('aria-checked') === 'true' : null,
       options,
-      text
+      text: inputType === 'password' ? '' : text
     });
 
-    if (elements.length >= 120) break;
+
   }
 
-  const bodyText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 4000);
+  const bodyText = ((root === document ? document.body : root)?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 4000);
   const hasCaptcha = Boolean(
     document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .g-recaptcha, .h-captcha, .cf-turnstile')
   );
 
-  return { elements, nextId, bodyText, hasCaptcha };
+  return { elements, nextId, bodyText, hasCaptcha, modal: root !== document };
 }
-"""
+""".replace("__FILE_NAMES__", FILE_NAMES_JS)
 
 
 class DOMElement(BaseModel):
@@ -135,7 +240,14 @@ class DOMElement(BaseModel):
     checked: bool | None = None
     options: list[str] = Field(default_factory=list)
     text: str = ""
+    html_id: str = ""
     frame_url: str = ""
+    section: str = ""
+    autocomplete: str = ""
+    invalid: bool = False
+    validation_message: str = ""
+    empty: bool = False
+    widget_type: str = ""
 
 
 class PageSnapshot(BaseModel):
@@ -159,6 +271,14 @@ class PageSnapshot(BaseModel):
         }
 
 
+@dataclass(frozen=True)
+class ActionResult:
+    intended: str
+    observed: str
+    verified: bool
+    reason: str = ""
+
+
 class BrowserController:
     """Async Playwright wrapper for navigating and filling job forms."""
 
@@ -170,6 +290,7 @@ class BrowserController:
         self._context: BrowserContext | None = None
         self.page: Page | None = None
         self._element_frames: dict[int, Frame] = {}
+        self._fields: dict[int, DOMElement] = {}
 
     async def __aenter__(self) -> BrowserController:
         self._pw = await async_playwright().start()
@@ -204,7 +325,7 @@ class BrowserController:
     async def _first_visible_locator(self, selectors: tuple[str, ...]) -> Any | None:
         assert self.page is not None
         scope: Any = self.page
-        modals = self.page.locator('[role="dialog"], [aria-modal="true"]')
+        modals = self.page.locator('dialog[open], [role="dialog"], [aria-modal="true"], [data-automation-id="wd-popup-glass"]')
         try:
             modal_count = await modals.count()
             for idx in range(modal_count - 1, -1, -1):
@@ -500,18 +621,36 @@ class BrowserController:
         await self._switch_to_latest_tab_if_opened()
         assert self.page is not None
         self._element_frames.clear()
+        self._fields.clear()
 
         all_elements: list[DOMElement] = []
         body_parts: list[str] = []
         has_captcha = False
         next_id = 1
 
+        modal_frames: set[Frame] = set()
+        excluded_frames: set[Frame] = set()
         for frame in self.page.frames:
             try:
+                parent = frame.parent_frame
+                if parent in excluded_frames:
+                    excluded_frames.add(frame)
+                    continue
+                if parent is not None:
+                    owner = await frame.frame_element()
+                    if not await owner.is_visible() or (parent in modal_frames and not await owner.evaluate(
+                        """el => Boolean(el.closest('dialog[open], [role="dialog"], [aria-modal="true"], [data-automation-id="wd-popup-glass"]'))"""
+                    )):
+                        excluded_frames.add(frame)
+                        continue
                 result = await frame.evaluate(EXTRACT_INTERACTIVE_JS, next_id)
-            except Exception:
+            except PlaywrightError:
+                if not frame.is_detached():
+                    raise
                 continue
 
+            if result.get("modal"):
+                modal_frames.add(frame)
             next_id = result.get("nextId", next_id)
             if result.get("hasCaptcha"):
                 has_captcha = True
@@ -521,6 +660,7 @@ class BrowserController:
             for raw_el in result.get("elements", []):
                 el = DOMElement(**raw_el, frame_url=frame.url)
                 self._element_frames[el.element_id] = frame
+                self._fields[el.element_id] = el
                 all_elements.append(el)
 
         title = ""
@@ -542,77 +682,205 @@ class BrowserController:
         assert frame is not None
         return frame.locator(f'[data-job-bot-id="{element_id}"]').first
 
+    async def _field_locator(self, field: DOMElement, frame: Frame):
+        """Re-resolve a remounted field within the original frame and question."""
+        locator = frame.locator(f'[data-job-bot-id="{field.element_id}"]')
+        if self._fields.get(field.element_id) is field and await locator.count() == 1:
+            return locator
+        if field.html_id:
+            locator = frame.locator(f'{field.tag}[id={json.dumps(field.html_id)}]')
+            if await locator.count() == 1:
+                return locator
+        snapshot = await self.capture_snapshot()
+        matches = [item for item in snapshot.elements
+                   if self._element_frames[item.element_id] == frame
+                   and (item.tag, item.input_type, item.label, item.section, item.name)
+                   == (field.tag, field.input_type, field.label, field.section, field.name)]
+        if not (field.label or field.name) or len(matches) != 1:
+            raise ValueError("Could not uniquely identify the remounted field")
+        return self._locator_for(matches[0].element_id)
+
+    async def _scroll_center(self, locator: Any) -> None:
+        """Scroll element to viewport center so sticky headers/footers do not cover it."""
+        try:
+            await locator.evaluate(
+                "el => el.scrollIntoView({ block: 'center', inline: 'nearest' })"
+            )
+            await asyncio.sleep(0.15)
+        except Exception:
+            try:
+                await locator.scroll_into_view_if_needed(timeout=2_500)
+            except Exception:
+                pass
+
+    async def _pick_menu_item(self, locator: Any, frame: Frame, value: str) -> None:
+        """Select an exact option in the field's frame and read the committed value."""
+        owned = await locator.get_attribute("aria-controls") or await locator.get_attribute(
+            "aria-owns"
+        )
+        scope = frame
+        if owned:
+            scope = frame.locator(", ".join(f"[id={json.dumps(i)}]" for i in owned.split()))
+        elif await frame.locator('[role="listbox"]:visible').count() > 1:
+            raise ValueError("Multiple open menus and no associated popup")
+        options = scope.locator(
+            '[role="option"]:visible, [role="menuitem"]:visible, '
+            '[data-automation-id="promptOption"]:visible, [data-automation-id="menuItem"]:visible, '
+            '[data-automation-id="promptLeafNode"]:visible, [data-uxi-widget-type="selectinputlistitem"]:visible'
+        )
+        target = re.compile(r"^\s*" + re.escape(value.strip()) + r"\s*$", re.IGNORECASE)
+        widget_id = await locator.get_attribute("data-uxi-multiselect-id")
+        if widget_id:
+            options = frame.locator(
+                f'[data-uxi-multiselect-id={json.dumps(widget_id)}] [data-automation-id="promptOption"]:visible'
+            ).locator('xpath=self::*[not(ancestor::*[@data-automation-id="selectedItemList"])]')
+        matches = options.filter(has_text=target)
+        if not await matches.count() and await locator.evaluate(
+            "el => el.tagName === 'INPUT' && !el.readOnly"
+        ):
+            await locator.fill(value)
+        await matches.first.wait_for(state="visible", timeout=3_000)
+        if await matches.count() != 1:
+            raise ValueError("Multiple matching options")
+        await matches.click(timeout=4_000)
+        await matches.first.wait_for(state="hidden", timeout=2_000)
+
+    async def _select_custom_widget(self, locator: Any, frame: Frame, value: str) -> list[str]:
+        # A Workday prompt can use an explicit parent > leaf path.
+        workday_prompt = await locator.get_attribute("data-uxi-widget-type") == "selectinput"
+        path = value.split(" > ") if workday_prompt else [value]
+        if workday_prompt:
+            container = locator.locator('xpath=ancestor::*[@data-automation-id="multiSelectContainer"][1]')
+            # A preselected chip can completely cover the single-value search input.
+            # Replace it only for an explicitly resolved hierarchy.
+            if len(path) > 1 and await container.count():
+                selected = container.locator('[data-automation-id="selectedItem"]')
+                if await selected.count() == 1:
+                    if (await selected.inner_text()).strip().casefold() == path[-1].casefold():
+                        return [path[-1]]
+                    remove = container.locator('[data-automation-id="DELETE_charm"]')
+                    if await remove.count() == 1:
+                        await remove.click(timeout=4_000)
+        await locator.click(timeout=4_000)
+        for item in path:
+            await self._pick_menu_item(locator, frame, item)
+        return await locator.evaluate("""el => {
+          const owner = el.closest('[data-automation-id*="formField"], [data-uxi-widget-type="multiselect"]') || el.parentElement;
+          const chips = owner.querySelectorAll('[data-automation-id="selectedItem"], [data-automation-id="multiSelectSelectedItem"], [data-uxi-widget-type="multiselectitem"]');
+          if (chips.length) return Array.from(chips, c => c.innerText.trim());
+          if (el.getAttribute('aria-expanded') === 'true' || el.getAttribute('data-uxi-widget-type') === 'selectinput') return [];
+          return [el.tagName === 'BUTTON' ? el.innerText.trim() : el.value || el.innerText || ''];
+        }""")
+
     async def execute_action(
         self,
         action: FieldAction,
         resume_path: Path | None = None,
         cover_letter_path: Path | None = None,
-    ) -> str:
-        """Execute a single planned browser action and return a short log string."""
-        if action.action in {ActionType.WAIT, ActionType.DONE, ActionType.NEEDS_HUMAN}:
-            if action.action == ActionType.WAIT:
-                await asyncio.sleep(2.0)
-            return f"{action.action}: {action.reason or action.value}"
-
-        if action.element_id is None:
-            return f"skipped {action.action}: missing element_id"
-
-        locator = self._locator_for(action.element_id)
-        await locator.scroll_into_view_if_needed(timeout=5_000)
-
-        if action.action == ActionType.FILL:
-            await locator.click(timeout=5_000)
-            await locator.fill(action.value, timeout=5_000)
-            return f"filled [{action.element_id}] with '{action.value[:40]}'"
-
-        if action.action == ActionType.SELECT:
-            tag_name = await locator.evaluate("el => el.tagName.toLowerCase()")
-            if tag_name == "select":
-                try:
-                    await locator.select_option(label=action.value, timeout=5_000)
-                except Exception:
-                    await locator.select_option(value=action.value, timeout=5_000)
-            else:
-                # Custom ARIA combobox / dropdown fallback
-                await locator.click(timeout=5_000)
-                assert self.page is not None
-                await self.page.keyboard.type(action.value, delay=30)
-                await asyncio.sleep(0.4)
-                await self.page.keyboard.press("Enter")
-            return f"selected [{action.element_id}] -> '{action.value}'"
-
-        if action.action == ActionType.CHECK:
-            try:
-                await locator.check(timeout=5_000)
-            except Exception:
-                await locator.click(timeout=5_000)
-            return f"checked [{action.element_id}]"
-
-        if action.action in {ActionType.UPLOAD_RESUME, ActionType.UPLOAD_COVER_LETTER}:
-            file_path = resume_path if action.action == ActionType.UPLOAD_RESUME else cover_letter_path
-            label = "resume" if action.action == ActionType.UPLOAD_RESUME else "cover letter"
-            if file_path is None or not file_path.exists():
-                return f"skipped {label} upload [{action.element_id}]: file not found"
-            tag_name = await locator.evaluate("el => el.tagName.toLowerCase()")
-            input_type = await locator.evaluate(
-                "el => (el.getAttribute('type') || '').toLowerCase()"
-            )
-            if tag_name == "input" and input_type == "file":
-                await locator.set_input_files(str(file_path), timeout=10_000)
-            else:
-                assert self.page is not None
-                async with self.page.expect_file_chooser(timeout=5_000) as fc_info:
-                    await locator.click(timeout=5_000)
-                file_chooser = await fc_info.value
-                await file_chooser.set_files(str(file_path))
+    ) -> ActionResult:
+        value = action.value
+        if action.element_id not in self._element_frames:
+            return ActionResult(value, "", False, "Field is absent from the current snapshot")
+        frame = self._element_frames[action.element_id]
+        field_info = self._fields[action.element_id]
+        try:
+            locator = await self._field_locator(field_info, frame)
+            if field_info.tag in {"a", "button"} or field_info.input_type in {"submit", "button"}:
+                upload = action.action in {ActionType.UPLOAD_RESUME, ActionType.UPLOAD_COVER_LETTER}
+                upload_control = re.search(
+                    r"upload|attach|browse|choose file",
+                    field_info.text + " " + field_info.label,
+                    re.IGNORECASE,
+                )
+                if not (
+                    (upload and upload_control)
+                    or (
+                        action.action == ActionType.SELECT
+                        and (field_info.widget_type or field_info.role == "combobox")
+                    )
+                ):
+                    raise ValueError("Target is not a recognized field widget")
+            if action.action in {ActionType.UPLOAD_RESUME, ActionType.UPLOAD_COVER_LETTER}:
+                path = (
+                    resume_path if action.action == ActionType.UPLOAD_RESUME else cover_letter_path
+                )
+                if path is None or not path.is_file():
+                    return ActionResult(value, "", False, "Configured upload file is missing")
+                value = path.name
+                if field_info.input_type == "file" and path.name in await locator.evaluate(FILE_NAMES_JS):
+                    return ActionResult(value, value, True)
+                if await locator.evaluate("el => el.type === 'file'"):
+                    await locator.set_input_files(str(path), timeout=5_000)
+                    field = locator
+                else:
+                    async with self.page.expect_file_chooser(timeout=5_000) as event:
+                        await locator.click(timeout=5_000)
+                    chooser = await event.value
+                    await chooser.set_files(str(path))
+                    field = chooser.element
                 await self._wait_for_settle()
-            return f"uploaded {label} '{file_path.name}' to [{action.element_id}]"
-
-        if action.action == ActionType.CLICK:
-            await self._click_and_follow(locator)
-            return f"clicked [{action.element_id}]"
-
-        return f"noop [{action.element_id}]"
+                if field_info.input_type == "file":
+                    field = await self._field_locator(field_info, frame)
+                if field_info.input_type == "file" and await field.evaluate(
+                    """el => Boolean(el.closest('[data-automation-id="attachments-FileUpload"]'))"""
+                ):
+                    await frame.wait_for_function(
+                        "(args) => {const el = document.querySelector(args.selector); "
+                        f"return el && ({FILE_NAMES_JS})(el).includes(args.name);}}",
+                        arg={"selector": f'[data-job-bot-id="{field_info.element_id}"]',
+                             "name": value}, timeout=30_000,
+                    )
+                values = await field.evaluate(FILE_NAMES_JS)
+            elif action.action == ActionType.CHECK:
+                await locator.check(timeout=4_000)
+                value = "checked"
+                values = ["checked" if await locator.is_checked() else "unchecked"]
+            elif action.action in {ActionType.FILL, ActionType.SELECT}:
+                tag = await locator.evaluate("el => el.tagName.toLowerCase()")
+                if tag == "select":
+                    labels = await locator.locator("option").all_text_contents()
+                    matches = [
+                        label
+                        for label in labels
+                        if label.strip().casefold() == value.strip().casefold()
+                    ]
+                    if len(matches) != 1:
+                        raise ValueError("No unique matching select option")
+                    await locator.select_option(label=matches[0], timeout=4_000)
+                    values = await locator.locator("option:checked").all_text_contents()
+                elif (
+                    action.action == ActionType.SELECT
+                    or await locator.get_attribute("role") == "combobox"
+                    or await locator.get_attribute("data-uxi-widget-type") == "selectinput"
+                ):
+                    values = await self._select_custom_widget(locator, frame, value)
+                else:
+                    await locator.fill(value, timeout=4_000)
+                    locator = await self._field_locator(field_info, frame)
+                    await locator.blur(timeout=4_000)
+                    locator = await self._field_locator(field_info, frame)
+                    values = [
+                        await locator.evaluate(
+                            "el => el.isContentEditable ? el.innerText : el.value"
+                        )
+                    ]
+            else:
+                raise ValueError("Expected a field interaction")
+            if action.action in {ActionType.SELECT, ActionType.CHECK} or field_info.role == "combobox":
+                await self._wait_for_settle()
+            if field_info.widget_type == "selectinput" and " > " in value:
+                value = value.split(" > ")[-1]
+            if action.action == ActionType.FILL and tag in {"input", "textarea"}:
+                verified = value in values
+            else:
+                verified = any(
+                    item.strip().casefold() == value.strip().casefold() for item in values
+                )
+            return ActionResult(
+                value, ", ".join(values), verified, "" if verified else "Value mismatch"
+            )
+        except (PlaywrightError, ValueError, OSError) as exc:
+            return ActionResult(value, "", False, str(exc).splitlines()[0])
 
     async def _click_and_follow(self, locator: Any) -> None:
         """Click an element, handling potential new-tab popups."""
@@ -628,10 +896,7 @@ class BrowserController:
         locator = self._locator_for(element_id)
         if await locator.count() == 0:
             raise LookupError(f"Element [{element_id}] is no longer present in the DOM")
-        try:
-            await locator.scroll_into_view_if_needed(timeout=2_500)
-        except Exception:
-            pass
+        await self._scroll_center(locator)
         await self._click_and_follow(locator)
 
     async def highlight_element(self, element_id: int) -> None:
