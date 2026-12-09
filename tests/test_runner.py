@@ -459,3 +459,35 @@ async def test_runner_workday_creates_then_reuses_saved_account(tmp_path: Path) 
     res2 = await runner2.run_url(wd_url, browser=browser2)
     assert res2[0].status == "applied"
     assert browser2.workday_auth_calls == [("aasif@example.com", "Secret#123", False)]
+
+
+async def test_manual_degree_review_resumes_same_application(tmp_path: Path) -> None:
+    url = "https://jobs.example.com/posting/123"
+    degree = DOMElement(element_id=1, tag="button", widget_type="listbox", required=True,
+                        empty=True, label="Degree Select One Required")
+    next_button = DOMElement(element_id=2, tag="button", text="Save and Continue")
+    form = PageSnapshot(url=url, title="Education", body_text="", elements=[degree, next_button])
+    selected = degree.model_copy(update={
+        "label": "Degree B.Tech Required", "empty": False, "current_value": "B.Tech",
+    })
+    browser = FakeBrowser([
+        form,
+        form.model_copy(update={"elements": [selected, next_button]}),
+        PageSnapshot(url=url, title="Review", body_text="",
+                     elements=[DOMElement(element_id=3, tag="button", text="Submit")]),
+    ])
+    prompts = []
+    runner = ApplicationRunner(
+        AppSettings(_env_file=None, headless=False, submit_mode="dry_run", screenshots_dir=tmp_path),
+        CandidateProfile(manual_review_fields={url: ["Degree"]}),
+        None, LocalStateStore(tmp_path / "state.json"),
+        SequencePlanner([
+            PagePlan(page_state="application_form", next_element_id=2),
+            PagePlan(page_state="application_form", submit_element_id=3),
+        ]),
+        prompt_fn=lambda message: prompts.append(message) or "",
+    )
+    result = (await runner.run_url(url, browser=browser))[0]
+    assert result.status == "dry_run_ready"
+    assert len(prompts) == 1 and not browser.executed
+    assert browser.clicked == [2]

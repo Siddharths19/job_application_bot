@@ -503,3 +503,173 @@ async def test_open_degree_menu_replans_with_employers_actual_labels(browser, tm
       <button>Submit Application</button>""")
     assert result.status == "dry_run_ready", result
     assert await browser.page.locator("#degree").inner_text() == "BS"
+
+
+async def test_prior_employer_and_workday_source_advance_to_review(browser, tmp_path):
+    def decide(fields):
+        if any(field["text"] == "Submit Application" for field in fields):
+            return submit_plan(fields)
+        next_button = next(f for f in fields if f["text"] == "Save and Continue")
+        # Even if the planner misclassifies it, this button opens the next step.
+        return PagePlan(page_state="application_form", submit_element_id=next_button["element_id"])
+
+    runner = make_runner(tmp_path, decide)
+    runner.profile.prior_employers = ["Incedo Inc."]
+    runner.profile.custom_answers["How Did You Hear About Us?"] = "Career Center/ Job Board"
+    result = await run_fixture(browser, runner, """
+      <section id="info">
+        <fieldset><legend>Have you previously been employed by Wells Fargo or engaged as a contingent resource?*</legend>
+          <label><input type="radio" name="past" checked>Yes</label>
+          <label><input type="radio" name="past" id="no">No</label>
+        </fieldset>
+        <div data-automation-id="multiSelectContainer" data-uxi-multiselect-id="source">
+          <input aria-label="How Did You Hear About Us?*" aria-required="true"
+            data-uxi-widget-type="selectinput" data-uxi-multiselect-id="source" enterkeyhint="search"
+            onkeydown="if(event.key==='Enter') choices.hidden=false">
+          <div id="choices" hidden><button data-automation-id="promptOption" onclick="
+            chip.textContent=this.textContent;choices.hidden=true">Career Center/ Job Board</button></div>
+          <span data-automation-id="selectedItem" id="chip"></span>
+        </div>
+        <button onclick="if(no.checked && chip.textContent) {info.hidden=true;review.hidden=false}">
+          Save and Continue</button>
+      </section>
+      <section hidden id="review"><button onclick="window.sent=true">Submit Application</button></section>
+    """)
+    assert result.status == "dry_run_ready", result
+    assert await browser.page.locator("#no").is_checked()
+    assert await browser.page.locator("#review").is_visible()
+    assert not await browser.page.evaluate("Boolean(window.sent)")
+
+
+async def test_workday_search_enter_commits_a_unique_chip(browser):
+    await browser.page.set_content("""
+      <div data-automation-id="multiSelectContainer" data-uxi-multiselect-id="school">
+        <input aria-label="School" data-uxi-widget-type="selectinput" data-uxi-multiselect-id="school"
+          enterkeyhint="search" onkeydown="if(event.key==='Enter') {
+            chip.textContent=this.value;this.value='';chip.hidden=false;
+          }">
+        <span hidden id="chip" data-automation-id="selectedItem"></span>
+      </div>""")
+    field = (await browser.capture_snapshot()).elements[0]
+    result = await browser.execute_action(
+        FieldAction(element_id=field.element_id, action=ActionType.SELECT, value="Other")
+    )
+    assert result.verified and result.observed == "Other"
+
+
+@pytest.mark.parametrize(("employer", "expected"), [("Incedo", "Yes"), ("Wells Fargo", "No")])
+def test_named_employer_requires_complete_history(employer, expected):
+    from job_bot.browser import DOMElement, PageSnapshot
+    from job_bot.forms import next_known_field
+
+    fields = [
+        DOMElement(element_id=i, tag="input", input_type="radio", checked=False,
+                   label=f"Have you previously worked for {employer}? -> {answer}")
+        for i, answer in enumerate(("Yes", "No"), start=1)
+    ]
+    snap = PageSnapshot(url="https://example.com", title="", body_text="", elements=fields)
+    assert next_known_field(snap, CandidateProfile(work_experience=[{"company": "Another"}])) is None
+    action = next_known_field(snap, CandidateProfile(prior_employers=["Incedo Inc."]))
+    assert action and action.value == expected
+
+
+async def test_degree_reserved_for_this_job_pauses_before_planning(browser, tmp_path):
+    runner = make_runner(tmp_path, lambda fields: pytest.fail("Manual field sent to planner"))
+    runner.profile.manual_review_fields["https://fixture.invalid/job"] = ["Degree"]
+    result = await run_fixture(browser, runner, """
+      <button aria-haspopup="listbox" aria-label="Degree Select One Required">Select One</button>
+      <button>Save and Continue</button>""")
+    assert result.status == "needs_human"
+    assert "Degree" in result.note and "blank" in result.note
+    assert await browser.page.get_by_text("Select One", exact=True).is_visible()
+
+
+async def test_date_segment_normalizes_leading_zero(browser):
+    await browser.page.set_content("""
+      <input aria-label="Month" onblur="this.value=Number(this.value)">""")
+    month = (await browser.capture_snapshot()).elements[0]
+    result = await browser.execute_action(
+        FieldAction(element_id=month.element_id, action=ActionType.FILL, value="01")
+    )
+    assert result.verified and result.observed == "1"
+
+
+async def test_experience_adds_and_verifies_languages_and_certificate(browser, tmp_path):
+    def decide(fields):
+        if any(f["text"] == "Submit Application" for f in fields):
+            return submit_plan(fields)
+        next_button = next(f for f in fields if f["text"] == "Save and Continue")
+        return PagePlan(page_state="application_form", next_element_id=next_button["element_id"])
+
+    runner = make_runner(tmp_path, decide)
+    runner.profile.certifications = [{"name": "Cloud Practitioner", "issued": "2024-11-18"}]
+    runner.profile.languages = [
+        {"language": name, "fluent": True, "speaking": "Fluent"} for name in ("English", "Hindi")
+    ]
+    runner.profile.custom_answers["Certifications 1 / Certification"] = "Cloud Practitioner"
+    html = """
+      <main id="experience"><h1>My Experience</h1>
+      <section><h2>Certifications</h2><button onclick="add(this, 'cert')">Add</button></section>
+      <section><h2>Languages</h2><button onclick="add(this, 'lang')">Add</button></section>
+      <button onclick="experience.hidden=true;review.hidden=false">Save and Continue</button></main>
+      <main id="review" hidden><h1>Application Questions</h1><button>Submit Application</button></main>
+      <template id="cert"><label>Certification<select required><option value="">Select One</option>
+        <option>Cloud Practitioner</option></select></label><section><h4>Issued Date</h4>
+        <label>Month<input required></label><label>Day<input required></label>
+        <label>Year<input required></label></section></template>
+      <template id="lang"><label>Language<select required><option value="">Select One</option>
+        <option>English</option><option>Hindi</option></select></label>
+        <label>I am fluent in this language.<input type="checkbox"></label>
+        <label>Speaking<select required><option value="">Select One</option>
+        <option>3 - Fluent</option></select></label></template>
+      <script>
+      function add(button, id) {
+        let section = button.parentElement;
+        let row = document.createElement("article");
+        let heading = document.createElement("h3");
+        heading.textContent = (id==="cert" ? "Certifications " : "Language ") +
+                              (section.querySelectorAll("article").length + 1);
+        row.append(heading, document.getElementById(id).content.cloneNode(true));
+        button.before(row); button.textContent="Add Another";
+      }
+      </script>"""
+    result = await run_fixture(browser, runner, html)
+    assert result.status == "dry_run_ready", result
+    assert await browser.page.locator("article").count() == 3
+    assert await browser.page.locator("article select").evaluate_all(
+        "fields=>fields.map(f=>f.value)"
+    ) == ["Cloud Practitioner", "English", "3 - Fluent", "Hindi", "3 - Fluent"]
+    assert await browser.page.locator("article input:not([type])").evaluate_all(
+        "fields=>fields.map(f=>f.value)"
+    ) == ["11", "18", "2024"]
+    assert await browser.page.locator("article input:checked").count() == 2
+
+
+def test_suggested_skills_and_unavailable_names_are_not_added_again():
+    from job_bot.browser import DOMElement, PageSnapshot
+    from job_bot.forms import next_known_field
+
+    skills = DOMElement(element_id=1, tag="input", label="Type to Add Skills",
+                        widget_type="selectinput", current_value=(
+                            "Python (Programming Language) (Suggested), Structured Query Language (SQL) (Suggested)"
+                        ))
+    page = PageSnapshot(url="https://example.org/apply", title="My Experience",
+                        body_text="", elements=[skills])
+    profile = CandidateProfile(skills=["Python", "SQL", "FastAPI", "Docker"])
+    action = next_known_field(page, profile, {"FastAPI"})
+    assert action and action.value == "Docker"
+    assert next_known_field(page, profile, {"FastAPI", "Docker"}) is None
+
+
+async def test_workday_speaking_matches_numbered_level_on_first_open(browser):
+    await browser.page.set_content("""
+      <button id="level" aria-label="Speaking Select One Required" aria-haspopup="listbox"
+        aria-controls="levels" onclick="setTimeout(()=>levels.hidden=false,100)">Select One</button>
+      <div id="levels" hidden><button role="option" onclick="
+        level.textContent=this.textContent;levels.hidden=true">3 - Fluent</button></div>
+    """)
+    field = (await browser.capture_snapshot()).elements[0]
+    result = await browser.execute_action(
+        FieldAction(element_id=field.element_id, action=ActionType.SELECT, value="Fluent")
+    )
+    assert result.verified and result.observed == "3 - Fluent"

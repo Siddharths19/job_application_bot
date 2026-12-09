@@ -117,12 +117,17 @@ class CandidateProfile(BaseModel):
     work_authorization: WorkAuthorization = Field(default_factory=WorkAuthorization)
     preferences: PreferencesInfo = Field(default_factory=PreferencesInfo)
     documents: DocumentsInfo = Field(default_factory=DocumentsInfo)
+    # An explicit, complete list, including contingent engagements. None means unknown.
+    prior_employers: list[str] | None = None
     work_experience: list[dict[str, Any]] = Field(default_factory=list)
     education: list[dict[str, Any]] = Field(default_factory=list)
+    certifications: list[dict[str, Any]] = Field(default_factory=list)
+    languages: list[dict[str, Any]] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
     summary: str = ""
     eeo: dict[str, str] = Field(default_factory=dict)
     custom_answers: dict[str, str] = Field(default_factory=dict)
+    manual_review_fields: dict[str, list[str]] = Field(default_factory=dict)
     site_answers: dict[str, dict[str, str]] = Field(default_factory=dict)
     extra: dict[str, Any] = Field(default_factory=dict)
 

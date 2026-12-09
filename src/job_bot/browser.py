@@ -783,6 +783,12 @@ class BrowserController:
             options = frame.locator(
                 f'[data-uxi-multiselect-id={json.dumps(widget_id)}] [data-automation-id="promptOption"]:visible'
             ).locator('xpath=self::*[not(ancestor::*[@data-automation-id="selectedItemList"])]')
+        # Workday numbers proficiency levels in some language menus. Resolve the
+        # actual option after the popup renders, including on the first snapshot.
+        label = (await locator.get_attribute("aria-label") or "").casefold()
+        proficiency = re.match(r"^(reading|speaking|writing)\b", label)
+        if proficiency:
+            target = re.compile(r"^\s*(?:\d+\s*[-–:]\s*)?" + re.escape(value.strip()) + r"\s*$", re.I)
         matches = options.filter(has_text=target)
         if not await matches.count():
             labels = await options.all_text_contents()
@@ -795,16 +801,16 @@ class BrowserController:
         ):
             await locator.fill(value)
             if (await locator.get_attribute("enterkeyhint") == "search"
-                    and await locator.get_attribute("data-automation-id") == "searchBox"):
+                    and await locator.get_attribute("data-uxi-widget-type") == "selectinput"):
+                # Workday can commit a unique search result on Enter and immediately
+                # remove its menu. The selected chip is the readback in that case.
+                container = locator.locator('xpath=ancestor::*[@data-automation-id="multiSelectContainer"][1]')
+                chip = container.locator('[data-automation-id="selectedItem"]:visible').filter(has_text=target)
+                ready = matches if intermediate else matches.or_(chip)
                 await locator.press("Enter")
-                try:
-                    await matches.first.wait_for(state="visible", timeout=2_000)
-                except PlaywrightError:
-                    # Broaden the displayed choices, but commit only an exact match.
-                    words = value.split()
-                    if len(words) > 1:
-                        await locator.fill(" ".join(words[:-1]))
-                        await locator.press("Enter")
+                await ready.first.wait_for(state="visible", timeout=4_000)
+                if not intermediate and await chip.count():
+                    return
         await matches.first.wait_for(state="visible", timeout=3_000)
         if await matches.count() != 1:
             raise ValueError("Multiple matching options")
@@ -829,7 +835,13 @@ class BrowserController:
                     if await remove.count() == 1:
                         await remove.click(timeout=4_000)
         if await locator.get_attribute("aria-expanded") != "true":
-            await locator.click(timeout=4_000)
+            if (workday_prompt and await locator.get_attribute("enterkeyhint") == "search"
+                    and await container.locator('[data-automation-id="selectedItem"]').count()):
+                # Selected chips can cover a Workday search input. Keyboard focus
+                # also preserves results that are already open after replanning.
+                await locator.focus(timeout=4_000)
+            else:
+                await locator.click(timeout=4_000)
         for index, item in enumerate(path):
             await self._pick_menu_item(locator, frame, item, intermediate=index + 1 < len(path))
         await self._wait_for_settle()
@@ -957,8 +969,14 @@ class BrowserController:
                 value = value.split(" > ")[-1]
             if action.action == ActionType.FILL and tag in {"input", "textarea"}:
                 verified = value in values
+                if not verified and field_info.label.casefold() in {"month", "day"}:
+                    # Segmented Workday dates display 01 while the DOM stores 1.
+                    verified = bool(re.fullmatch(r"0[1-9]", value)) and value[1:] in values
             elif action.action == ActionType.SELECT:
                 verified = any(option_key(item) == option_key(value) for item in values)
+                if not verified and re.match(r"^(reading|speaking|writing)\b", field_info.label, re.I):
+                    verified = any(option_key(re.sub(r"^\d+\s*[-–:]\s*", "", item)) == option_key(value)
+                                   for item in values)
             else:
                 verified = value in values
             return ActionResult(

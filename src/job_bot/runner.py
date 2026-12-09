@@ -13,15 +13,18 @@ from playwright.async_api import Error as PlaywrightError
 from pydantic import BaseModel
 from rich.console import Console
 
-from job_bot.browser import ActionResult, BrowserController, PageSnapshot
+from job_bot.browser import ActionResult, BrowserController, PageSnapshot, option_key
 from job_bot.config import AppSettings, CandidateProfile, SubmitMode
 from job_bot.forms import (
     answer_conflict,
     changed_answer,
     confirmed,
     field_identity,
+    is_skill_picker,
+    known_answer,
     navigation_blocker,
     next_known_field,
+    question_label,
 )
 from job_bot.llm import ActionType, FieldAction, PagePlan
 from job_bot.sheets import GoogleSheetClient, JobRow, LocalStateStore
@@ -87,7 +90,8 @@ def _describe_element(snapshot: PageSnapshot, element_id: int | None) -> str:
     for el in snapshot.elements:
         if el.element_id == element_id:
             label = el.label or el.text or el.name or el.input_type or el.tag
-            label = label.replace("\n", " ").strip()[:60]
+            question, separator, option = label.replace("\n", " ").strip().partition(" -> ")
+            label = question[:60] + separator + option
             return f'[{element_id}] {el.tag} "{label}"'
     return f"[{element_id}]"
 
@@ -337,10 +341,14 @@ class ApplicationRunner:
     async def apply_to_job(self, browser: BrowserProtocol, job: JobRow) -> JobRunResult:
         profile_data = self.profile.to_prompt_dict(base_dir=self.base_dir)
         site_answers = profile_data.pop("site_answers", {})
+        review_by_url = profile_data.pop("manual_review_fields", {})
+        manual_labels: set[str] = set()
+        reviewed: set[tuple[str, ...]] = set()
         resume_path = self.profile.resolve_resume_path(base_dir=self.base_dir)
         cover_letter_path = self.profile.resolve_cover_letter_path(base_dir=self.base_dir)
         history: list[str] = []
         submitted = False
+        receipt_retries = 0
         last_url = job.url
         naukri_login_retried = False
         stalled_retries = 0
@@ -385,6 +393,9 @@ class ApplicationRunner:
         missing_control_retry = False
         retried_workday_entry = False
         retried_options: set[tuple[str, ...]] = set()
+        awaiting_step = False
+        unavailable_skills: set[str] = set()
+        satisfied_fields: set[tuple[str, ...]] = set()
         previous_operation = None
         form_url = None
 
@@ -403,6 +414,10 @@ class ApplicationRunner:
             try:
                 snapshot = await browser.capture_snapshot()
             except (PlaywrightError, OSError, ValueError) as exc:
+                if submitted and isinstance(exc, PlaywrightError) and "context was destroyed" in str(exc).lower() and receipt_retries < 3:
+                    receipt_retries += 1
+                    await asyncio.sleep(1)
+                    continue
                 status = "submission_unconfirmed" if submitted else "needs_review"
                 return outcome(status, f"Could not inspect the active form: {exc}")
             last_url = snapshot.url
@@ -441,15 +456,57 @@ class ApplicationRunner:
             answers = self.profile.custom_answers | site_answers.get(
                 urlparse(snapshot.url).hostname or "", {}
             )
+            tenant = extract_workday_tenant_key(snapshot.url)
+            if tenant:
+                answers.update(site_answers.get(tenant, {}))
+            answers.update(site_answers.get(job.url, {}))
+            answers.update(site_answers.get(snapshot.url, {}))
             active_profile = self.profile.model_copy(update={"custom_answers": answers})
             profile_data["custom_answers"] = answers
-            known = next_known_field(snapshot, active_profile) if snapshot.url == form_url else None
+            for url, labels in review_by_url.items():
+                prefix = url.rstrip("/") + "/"
+                if any((u.rstrip("/") + "/").startswith(prefix) for u in (job.url, snapshot.url)):
+                    manual_labels.update(label.casefold() for label in labels)
+            manual_ids = set()
+            prompted = False
+            if manual_labels and not submitted:
+                for field in snapshot.elements:
+                    label = question_label(field)
+                    if label.casefold() not in manual_labels:
+                        continue
+                    manual_ids.add(field.element_id)
+                    key = (field.frame_url, field.section, field.html_id, label)
+                    if key in reviewed:
+                        continue
+                    shown = field.current_value or "blank"
+                    reason = f"{label} is reserved for your review on this application (currently {shown})"
+                    if self._handle_human_checkpoint(reason) == "skip":
+                        return outcome("needs_human", reason)
+                    reviewed.add(key)
+                    prompted = True
+                    break
+            if prompted:
+                continue  # Manual edits may have remounted the form.
+            editable = snapshot
+            if manual_ids:
+                editable = snapshot.model_copy(update={
+                    "elements": [f for f in snapshot.elements if f.element_id not in manual_ids]
+                })
+            can_fill = not any(field.input_type == "password" for field in editable.elements)
+            known = next_known_field(editable, active_profile, unavailable_skills) if can_fill and snapshot.url == form_url else None
             if submitted:
                 plan = PagePlan(page_state="confirmation", summary="Visible application receipt")
             elif known:
                 plan = PagePlan(page_state="application_form", actions=[known])
             else:
-                plan = self.planner.plan_page(profile_data, snapshot.to_llm_dict(), history)
+                planner_view = editable.model_copy(update={
+                    "elements": [f for f in editable.elements if field_identity(f) not in satisfied_fields]
+                }) if satisfied_fields else editable
+                plan = self.planner.plan_page(profile_data, planner_view.to_llm_dict(), history)
+                if can_fill and plan.page_state == "application_form":
+                    known = next_known_field(editable, active_profile, unavailable_skills)
+                    if known:
+                        plan = PagePlan(page_state="application_form", actions=[known])
             form_url = snapshot.url if plan.page_state == "application_form" else None
             _log_step_plan(step, snapshot, plan)
             history.append(f"step {step} ({plan.page_state}): {plan.summary}")
@@ -534,16 +591,14 @@ class ApplicationRunner:
                     )
                 continue
 
-            action = None
-            if plan.page_state == "application_form":
-                action = next_known_field(snapshot, active_profile)
-            if action is None and plan.actions:
-                action = plan.actions[0]
+            action = plan.actions[0] if plan.actions else None
             target_id = (
                 plan.submit_element_id
                 if plan.submit_element_id is not None
                 else plan.next_element_id
             )
+            if target_id in manual_ids or (action and action.element_id in manual_ids):
+                return outcome("needs_review", "Planner targeted a field reserved for manual review")
             if action and action.action == ActionType.CLICK:
                 if target_id is not None and target_id != action.element_id:
                     return outcome("needs_review", "Ambiguous click and navigation targets")
@@ -594,8 +649,22 @@ class ApplicationRunner:
                 )
                 if field is None:
                     return outcome("needs_review", "Field is absent from the current snapshot")
+                if (is_skill_picker(field) and action.action in {ActionType.FILL, ActionType.SELECT}
+                        and (action.value in unavailable_skills or option_key(action.value) in
+                             {option_key(v) for v in field.current_value.split(", ")})):
+                    satisfied_fields.add(field_identity(field))
+                    history.append("Skills reviewed. Continue with the remaining fields or navigation.")
+                    continue
                 conflict = answer_conflict(field, action, active_profile, snapshot)
                 if conflict:
+                    intended = known_answer(field, active_profile, snapshot)
+                    if intended and option_key(field.current_value) == option_key(intended.split(" > ")[-1]):
+                        satisfied_fields.add(field_identity(field))
+                        history.append(f"{field.label} already matches the configured answer. Continue with other fields.")
+                        continue
+                    if self._resume_after_field_issue(conflict):
+                        history.append(f"User reviewed {field.label}. Reinspect the form.")
+                        continue
                     return outcome("needs_review", conflict)
                 result = await browser.execute_action(
                     action, resume_path=resume_path, cover_letter_path=cover_letter_path
@@ -603,26 +672,45 @@ class ApplicationRunner:
                 target = _describe_element(snapshot, action.element_id)
                 if not result.verified:
                     key = field_identity(field)
-                    if (action.action == ActionType.SELECT or field.widget_type == "selectinput") and key not in retried_options:
+                    retry_key = (*key, action.value) if is_skill_picker(field) else key
+                    if (action.action == ActionType.SELECT or field.widget_type == "selectinput") and retry_key not in retried_options:
                         refreshed = await browser.capture_snapshot()
                         same_field = next(
                             (f for f in refreshed.elements if field_identity(f) == key), None
                         )
-                        if same_field and same_field.options and same_field.options != field.options:
-                            retried_options.add(key)
+                        if (same_field and same_field.current_value == field.current_value
+                                and (same_field.options != field.options or field.widget_type == "selectinput")):
+                            retried_options.add(retry_key)
+                            previous_operation = None
                             history.append(
-                                f"{target}: {action.value!r} was not committed. Inspect the newly visible options."
+                                f"{target}: {action.value!r} was not committed. Check the available options and field instructions before retrying."
                             )
+                            continue
+                    if known and is_skill_picker(field) and not field.required:
+                        refreshed = await browser.capture_snapshot()
+                        same = next((f for f in refreshed.elements if field_identity(f) == key), None)
+                        if same and same.current_value == field.current_value:
+                            skill = action.value
+                            unavailable_skills.add(skill)
+                            history.append(f"No verified menu match for optional skill {skill!r}. Keep the existing skills.")
+                            console.print(f"    Optional skill left out: {skill}")
                             continue
                     detail = result.reason
                     if result.reason == "Value mismatch":
                         detail = f"expected {result.intended!r}, observed {result.observed!r}"
-                    return outcome("needs_review", f"{target}: {detail}")
+                    reason = f"{target}: {detail}"
+                    if self._resume_after_field_issue(reason):
+                        history.append(f"User reviewed {target}. Read its current value.")
+                        continue
+                    return outcome("needs_review", reason)
                 # Upload-launch buttons do not display filenames. The file chooser
                 # verifies their backing input directly.
                 if field.tag != "button" or action.action == ActionType.SELECT:
                     verified_fields[field_identity(field)] = result.observed
+                console.print(f"    [green]Verified:[/green] {target}")
                 history.append(f"Verified {target}")
+                awaiting_step = False
+                stalled_retries = 0
                 field_actions += 1
                 if field_actions >= 200:
                     return outcome("needs_review", "Field interaction limit reached")
@@ -646,16 +734,23 @@ class ApplicationRunner:
                 )
                 if final_control:
                     plan.submit_element_id = target_id
+                elif re.fullmatch(r"save (?:and|&) continue", label.strip(), re.IGNORECASE):
+                    plan.next_element_id = target_id
+                    plan.submit_element_id = None
+                opening_menu = (
+                    plan.page_state == "application_form" and not plan.submit_element_id
+                    and target.widget_type in {"listbox", "selectinput"}
+                )
                 if plan.submit_element_id is None and plan.next_element_id is None:
-                    if re.match(
-                        r"^(add|edit|open|autofill|apply manually|continue|next)\b",
+                    if opening_menu or re.match(
+                        r"^(add|edit|open|autofill|apply manually|save (?:and|&) continue|continue|next)\b",
                         label,
                         re.IGNORECASE,
                     ):
                         plan.next_element_id = target_id
                     else:
                         return outcome("needs_review", f"Unclassified browser click: {label}")
-                field_navigation = re.match(r"^(add|edit|open)\b", label, re.IGNORECASE)
+                field_navigation = opening_menu or re.match(r"^(add|edit|open)\b", label, re.IGNORECASE)
                 if plan.page_state == "application_form" and not (
                     plan.submit_element_id or field_navigation
                 ):
@@ -669,6 +764,9 @@ class ApplicationRunner:
                     plan.page_state == "application_form" and not field_navigation
                 ) or plan.submit_element_id is not None:
                     blocker = navigation_blocker(snapshot) or changed_answer(snapshot, verified_fields)
+                    if blocker and self._resume_after_field_issue(blocker):
+                        history.append(f"User reviewed {blocker}. Reinspect the form.")
+                        continue
                     if blocker:
                         return outcome("needs_review", blocker)
 
@@ -724,8 +822,11 @@ class ApplicationRunner:
                 try:
                     await browser.click_element_by_id(plan.next_element_id)
                     form_url = None
+                    awaiting_step = not field_navigation
+                    stalled_retries = 0
                     if not field_navigation:
                         verified_fields.clear()
+                        satisfied_fields.clear()
                     history.append(f"clicked next [{plan.next_element_id}]")
                 except Exception as exc:
                     msg = f"click next [{plan.next_element_id}] failed: {exc}"
@@ -733,7 +834,8 @@ class ApplicationRunner:
                     history.append(msg)
                 continue
 
-            if stalled_retries < 1:
+            # Workday can leave only its header visible between wizard steps.
+            if stalled_retries < (5 if awaiting_step else 1):
                 stalled_retries += 1
                 await asyncio.sleep(1)
                 continue
@@ -752,11 +854,19 @@ class ApplicationRunner:
             steps_taken=self.settings.max_steps_per_job,
         )
 
+    def _resume_after_field_issue(self, reason: str) -> bool:
+        return not self.settings.headless and self._handle_human_checkpoint(
+            f"Complete or correct this field on the current page: {reason}"
+        ) == "continue"
+
     def _handle_human_checkpoint(self, reason: str) -> str:
         if self.settings.headless:
             return "skip"
         console.print(f"\n[bold yellow]Human input needed:[/bold yellow] {reason}")
-        response = self.prompt_fn(
-            "  Complete this step in the browser and press Enter to continue, or type 'skip' to move on: "
-        ).strip().lower()
+        try:
+            response = self.prompt_fn(
+                "  Complete this step in the browser and press Enter to continue, or type 'skip' to move on: "
+            ).strip().lower()
+        except EOFError:
+            return "skip"
         return "skip" if response == "skip" else "continue"

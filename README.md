@@ -94,7 +94,7 @@ uv run job-bot run --mode auto
 
 ## Form verification and tests
 
-The runner inspects the active form after each field edit. It uses the candidate profile for recognized contact and address fields, and the configured planner for other questions. A missing upload, ambiguous choice, mismatched value, or invalid required field produces `needs_review` with the affected field when available. For a Workday hierarchical prompt, an explicit path such as `Job Board > Indeed` selects the named parent and leaf.
+The runner inspects the active form after each field edit. It uses the candidate profile for recognized contact and address fields, and the configured planner for other questions. A visible browser session can pause on an unresolved dropdown or validation error so you can correct the field and resume on the same page. Headless runs report the blocking field. For a Workday hierarchical prompt, an explicit path such as `Job Board > Indeed` selects the named parent and leaf.
 
 After a submit click, the runner looks for a visible receipt. A `submission_unconfirmed` row is held out of subsequent sheet runs. Check the employer portal before clearing that status in the sheet and the local state store. Direct URL runs bypass sheet and local application history.
 

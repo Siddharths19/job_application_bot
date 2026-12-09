@@ -41,8 +41,15 @@ documents:
 # Optional structured records supplement the text extracted from the resume.
 # Each work record can include job_title, company, location, from, to, and description.
 # Each education record can include school, degree, field_of_study, from, and to.
+# Complete list of employers (including contingent engagements) for prior-employment questions.
+# Leave null if the list is unknown or incomplete.
+prior_employers: null
 work_experience: []
 education: []
+# Certifications may include name, issuer, issued, expires, and credential_id.
+certifications: []
+# Languages may include language, speaking, reading, writing, and fluent.
+languages: []
 skills: []
 
 summary: |
@@ -61,5 +68,8 @@ custom_answers:
   "How did you hear about this role?": "Company career page / Job board"
   "Why are you interested in this company?": "Use the job description and my background summary to write a concise, genuine 2-3 sentence answer."
 
-# Exact dropdown answers for a particular portal hostname, keyed by question.
+# Exact dropdown answers for a portal hostname, Workday tenant key, or exact job URL, keyed by question.
 site_answers: {}
+
+# To handle a field yourself, map the job posting URL to a list of field labels.
+manual_review_fields: {}
